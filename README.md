@@ -1,0 +1,86 @@
+# PaperStrip
+
+A clean-room, zero-dependency, keyboard-first horizontal scrolling window manager for macOS — inspired by GNOME PaperWM and Niri, built in pure Swift.
+
+- **License**: [MIT](./LICENSE)
+- **Zero external dependencies**: Pure Swift 6 + macOS system frameworks (`AppKit`, `ApplicationServices`, `Carbon`, `CoreGraphics`)
+- **Zero UI chrome**: No Dock icon, no menu bar icon, no custom top bar, no borders, no overview, no embedded terminal
+
+## Features
+
+- **Single horizontal scrolling strip**:
+  - Focused window is **always strictly centered** (even with 1 or 2 windows on screen).
+  - Configurable inner gap (default `16px`) and outer margins (default `0px`).
+  - Native infinite loop wrap-around when cycling focus or moving columns.
+  - Preserves each app's initial window width (`default_width = "app"`) and reads back fixed-width macOS windows (e.g., System Settings) so adjacent gaps stay symmetrical.
+  - Cycles through golden-ratio width presets (`0.38195`, `0.5`, `0.61804`) and full-width toggle (restoring previous width).
+  - Offscreen windows park cleanly with a `1px` sliver inside screen borders to avoid macOS WindowServer bounce-back.
+- **Minimal global hotkeys**: Uses `Carbon RegisterEventHotKey` for only the 6 keys you configure (no `CGEventTap`, no Input Monitoring permission needed, zero interception of other shortcuts).
+- **Hot-reloading TOML config**: Edit `~/.config/paperstrip/config.toml` and save to apply immediately (built-in lightweight TOML parser, no external libraries).
+- **Per-App isolated async Accessibility writes**: Slow apps cannot block layout updates for other windows.
+- **Tiny CLI (`paperstripctl`)**: Inspect state, focused window bundle ID, manage floating exceptions, reload config, or trigger actions over a local Unix domain socket.
+
+## Default Hotkeys
+
+| Action | Default Hotkey |
+| --- | --- |
+| Focus left | `Control+Option+B` |
+| Focus right | `Control+Option+N` |
+| Move column left | `Control+Option+V` |
+| Move column right | `Control+Option+M` |
+| Cycle width (`0.382` / `0.5` / `0.618`) | `Control+Option+R` |
+| Toggle full width | `Control+Option+F` |
+
+## Build & Package (Swift Command Line Tools only — no Xcode required)
+
+```bash
+# Run unit tests (works with Command Line Tools alone, no Xcode needed)
+./scripts/test.sh
+
+# Optional (recommended for local dev): create a self-signed code-signing cert once
+# so macOS Accessibility permission persists across rebuilds
+./scripts/setup-signing.sh
+
+# Build release binaries and assemble build/PaperStrip.app
+./scripts/bundle.sh
+```
+
+### Local Install
+
+> **Note**: Do not run two tiling window managers at the same time (quit any existing window manager before launching PaperStrip).
+
+```bash
+cp -R build/PaperStrip.app /Applications/PaperStrip.app
+ln -sf /Applications/PaperStrip.app/Contents/MacOS/paperstripctl /opt/homebrew/bin/paperstripctl
+
+# Optional: copy starter config (otherwise generated automatically on first run)
+mkdir -p ~/.config/paperstrip
+cp config.example.toml ~/.config/paperstrip/config.toml
+
+# Launch PaperStrip and grant Accessibility permission when prompted
+open /Applications/PaperStrip.app
+```
+
+Grant Accessibility permission in **System Settings → Privacy & Security → Accessibility** for `PaperStrip.app`.
+
+## CLI Usage (`paperstripctl`)
+
+```bash
+paperstripctl ping
+paperstripctl status
+paperstripctl status --json
+paperstripctl focused
+paperstripctl rules
+paperstripctl float com.apple.calculator
+paperstripctl unfloat com.apple.calculator
+paperstripctl reload
+paperstripctl action focus_right
+paperstripctl rescue
+paperstripctl quit
+```
+
+## Architecture
+
+- `Sources/PaperStripCore/` — Platform-independent pure Swift core (`MinimalTOMLParser`, `PaperStripConfig`, `HotkeySpec`, `RuleEngine`, `StripState`, `StripLayoutEngine`, `LayoutAnimator`, `IPCProtocol`), covered by unit tests in `Tests/PaperStripCoreTests/`.
+- `Sources/PaperStrip/` — Headless macOS daemon (`AXBridge`, `AXWindowWriter`, `HotkeyManager`, `ConfigWatcher`, `IPCServer`, `WindowController`).
+- `Sources/PaperStripCLI/` — Lightweight Unix socket client (`paperstripctl`).
