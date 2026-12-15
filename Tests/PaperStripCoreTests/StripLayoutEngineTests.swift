@@ -228,6 +228,103 @@ struct StripLayoutEngineTests {
         #expect(StripLayoutEngine.rescueFrame(for: centered, usableFrame: usable) == nil)
     }
 
+    @Test("Rigid-strip logical animation keeps exact 16px gaps across visible and newly-entering parked windows on every frame")
+    func rigidStripKeepsExactGapsAcrossAllFrames() {
+        var state = StripState(
+            columns: [
+                StripColumn(id: 1, widthSpec: .proportion(0.5)),    // 1144
+                StripColumn(id: 2, widthSpec: .proportion(0.61804)), // 1414
+                StripColumn(id: 3, widthSpec: .proportion(0.5)),    // 1144 (initially parkedRight at 2303!)
+            ],
+            focusedID: 1
+        )
+
+        var engine = StripAnimationEngine(durationMs: 180)
+        let p0 = StripLayoutEngine.layout(state: state, usableFrame: usable, config: config)
+        #expect(p0[2].visibility == .parkedRight)
+        engine.syncStatic(placements: p0, usableFrame: usable, parkingVisiblePx: 1)
+
+        // Focus col 2 -> col 1 & col 2 slide left, col 3 enters from parkedRight.
+        state.focus(id: 2)
+        let p1 = StripLayoutEngine.layout(state: state, usableFrame: usable, config: config)
+        engine.retarget(to: p1, usableFrame: usable, parkingVisiblePx: 1)
+        #expect(engine.isAnimating == true)
+
+        // Verify instant Frame-1 kick (~25% displacement on first 60Hz tick), exact 16px gap on EVERY tick,
+        // and crisp finite-duration finish in <= 12 60Hz frames (no asymptotic tail!).
+        var finished = false
+        var tick = 0
+        var firstTickDelta: Double = 0
+        while !finished && tick < 20 {
+            let (_, done) = engine.step(dt: 1.0 / 60.0)
+            tick += 1
+            let w1 = engine.windows[1]!.currentLogical
+            let w2 = engine.windows[2]!.currentLogical
+            let w3 = engine.windows[3]!.currentLogical
+
+            if tick == 1 {
+                firstTickDelta = abs(w2.x - p0[1].logicalFrame.x)
+                let totalDelta = abs(p1[1].logicalFrame.x - p0[1].logicalFrame.x)
+                #expect(firstTickDelta > totalDelta * 0.22)
+            }
+
+            // Logical gaps between adjacent windows MUST remain 16.0px (within sub-pixel precision) on every frame!
+            #expect(abs((w2.x - w1.maxX) - 16.0) < 0.01)
+            #expect(abs((w3.x - w2.maxX) - 16.0) < 0.01)
+
+            // Whenever col 3 has entered the visible screen, its clamped screen gap to col 2 is exact 16px!
+            let s2 = StripAnimationEngine.clampForScreen(logical: w2, usableFrame: usable, parkingVisiblePx: 1)
+            let s3 = StripAnimationEngine.clampForScreen(logical: w3, usableFrame: usable, parkingVisiblePx: 1)
+            if s3.x < usable.maxX - 1 {
+                #expect(abs((s3.x - s2.maxX) - 16.0) <= 1.0)
+            }
+            finished = done
+        }
+        #expect(finished == true)
+        #expect(tick <= 12)
+        #expect(engine.windows[2]?.currentLogical == p1[1].logicalFrame)
+        #expect(engine.windows[3]?.currentLogical == p1[2].logicalFrame)
+    }
+
+    @Test("Infinite wrap-around enters smoothly from travel edge with exact 16px neighbor gap")
+    func wrapAroundEntersFromTravelEdgeCleanly() {
+        var state = StripState(
+            columns: [
+                StripColumn(id: 1, widthSpec: .proportion(0.5)),
+                StripColumn(id: 2, widthSpec: .proportion(0.5)),
+                StripColumn(id: 3, widthSpec: .proportion(0.5)),
+                StripColumn(id: 4, widthSpec: .proportion(0.5)),
+                StripColumn(id: 5, widthSpec: .proportion(0.5)),
+            ],
+            focusedID: 5
+        )
+        var engine = StripAnimationEngine(durationMs: 160)
+        let p5 = StripLayoutEngine.layout(state: state, usableFrame: usable, config: config)
+        engine.syncStatic(placements: p5, usableFrame: usable, parkingVisiblePx: 1)
+
+        // Wrap right from col 5 -> col 1
+        _ = state.focusAdjacent(.right, infiniteLoop: true)
+        let p1 = StripLayoutEngine.layout(state: state, usableFrame: usable, config: config)
+        engine.retarget(to: p1, usableFrame: usable, parkingVisiblePx: 1)
+
+        // Col 1 starts right at right display edge (2304) and col 2 sits 16px behind it
+        let start1 = engine.windows[1]!.currentLogical
+        let start2 = engine.windows[2]!.currentLogical
+        #expect(start1.x == usable.maxX)
+        #expect(abs((start2.x - start1.maxX) - 16.0) < 0.01)
+
+        // Step to completion
+        var done = false
+        var ticks = 0
+        while !done && ticks < 80 {
+            let (_, finished) = engine.step(dt: 1.0 / 60.0)
+            done = finished
+            ticks += 1
+        }
+        #expect(done == true)
+        #expect(engine.windows[1]?.currentLogical == p1[0].logicalFrame)
+    }
+
     @Test("FrameInterpolator eases out cleanly between endpoints")
     func instantAnimatorAndInterpolator() {
         let a = Rect(x: 0, y: 30, width: 500, height: 1000)
