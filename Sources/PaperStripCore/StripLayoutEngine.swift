@@ -1,0 +1,468 @@
+import Foundation
+
+public typealias WindowID = UInt32
+
+public enum Direction: String, Codable, Equatable, Sendable {
+    case left
+    case right
+}
+
+public enum ColumnWidthSpec: Codable, Equatable, Sendable {
+    case appInitial(Double)
+    case proportion(Double)
+    case fullWidth
+}
+
+public struct StripColumn: Codable, Equatable, Sendable {
+    public let id: WindowID
+    public var widthSpec: ColumnWidthSpec
+    public var previousWidthSpec: ColumnWidthSpec?
+    /// Learned lower width bound when an app refuses to shrink below its minimum width (e.g. Music 980px).
+    public var knownMinWidth: Double?
+    /// Learned upper width bound when an app refuses to grow beyond its maximum/fixed width (e.g. System Settings 740px).
+    public var knownMaxWidth: Double?
+
+    public init(
+        id: WindowID,
+        widthSpec: ColumnWidthSpec,
+        previousWidthSpec: ColumnWidthSpec? = nil,
+        knownMinWidth: Double? = nil,
+        knownMaxWidth: Double? = nil
+    ) {
+        self.id = id
+        self.widthSpec = widthSpec
+        self.previousWidthSpec = previousWidthSpec
+        self.knownMinWidth = knownMinWidth
+        self.knownMaxWidth = knownMaxWidth
+    }
+}
+
+public enum ColumnVisibility: String, Codable, Equatable, Sendable {
+    case focused
+    case visible
+    case parkedLeft
+    case parkedRight
+}
+
+public struct ColumnPlacement: Codable, Equatable, Sendable {
+    public let id: WindowID
+    public let columnIndex: Int
+    public let logicalFrame: Rect
+    public let targetFrame: Rect
+    public let visibility: ColumnVisibility
+
+    public init(
+        id: WindowID,
+        columnIndex: Int,
+        logicalFrame: Rect,
+        targetFrame: Rect,
+        visibility: ColumnVisibility
+    ) {
+        self.id = id
+        self.columnIndex = columnIndex
+        self.logicalFrame = logicalFrame
+        self.targetFrame = targetFrame
+        self.visibility = visibility
+    }
+}
+
+/// Pure, deterministic state machine for a single horizontal scrolling window strip.
+public struct StripState: Codable, Equatable, Sendable {
+    public private(set) var columns: [StripColumn]
+    public private(set) var focusedID: WindowID?
+
+    public init(columns: [StripColumn] = [], focusedID: WindowID? = nil) {
+        self.columns = columns
+        self.focusedID = focusedID ?? columns.first?.id
+    }
+
+    public var isEmpty: Bool { columns.isEmpty }
+    public var count: Int { columns.count }
+
+    public func index(of id: WindowID) -> Int? {
+        columns.firstIndex(where: { $0.id == id })
+    }
+
+    public mutating func insertWindow(
+        id: WindowID,
+        initialWidth: Double,
+        defaultWidthMode: DefaultWidthMode = .app,
+        presets: [Double] = [0.38195, 0.5, 0.61804],
+        insertAfterFocused: Bool = true,
+        focusNewWindow: Bool = false
+    ) {
+        if index(of: id) != nil {
+            if focusNewWindow {
+                focusedID = id
+            }
+            return
+        }
+
+        let spec: ColumnWidthSpec
+        switch defaultWidthMode {
+        case .app:
+            spec = .appInitial(max(120, initialWidth))
+        case .preset:
+            spec = .proportion(presets.first ?? 0.5)
+        }
+
+        let column = StripColumn(id: id, widthSpec: spec)
+        if insertAfterFocused, let focused = focusedID, let idx = index(of: focused) {
+            columns.insert(column, at: idx + 1)
+        } else {
+            columns.append(column)
+        }
+
+        if focusNewWindow || focusedID == nil {
+            focusedID = id
+        }
+    }
+
+    @discardableResult
+    public mutating func removeWindow(id: WindowID) -> Bool {
+        guard let idx = index(of: id) else { return false }
+        columns.remove(at: idx)
+        if focusedID == id {
+            if columns.isEmpty {
+                focusedID = nil
+            } else if idx < columns.count {
+                focusedID = columns[idx].id
+            } else {
+                focusedID = columns[columns.count - 1].id
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    public mutating func focus(id: WindowID) -> Bool {
+        guard index(of: id) != nil else { return false }
+        focusedID = id
+        return true
+    }
+
+    /// Moves focus one column left or right. Returns the newly focused WindowID if changed.
+    @discardableResult
+    public mutating func focusAdjacent(_ direction: Direction, infiniteLoop: Bool) -> WindowID? {
+        guard !columns.isEmpty else { return nil }
+        guard let current = focusedID, let idx = index(of: current) else {
+            focusedID = columns[0].id
+            return focusedID
+        }
+        guard columns.count > 1 else { return current }
+
+        let targetIdx: Int
+        switch direction {
+        case .left:
+            if idx > 0 {
+                targetIdx = idx - 1
+            } else if infiniteLoop {
+                targetIdx = columns.count - 1
+            } else {
+                return current
+            }
+        case .right:
+            if idx + 1 < columns.count {
+                targetIdx = idx + 1
+            } else if infiniteLoop {
+                targetIdx = 0
+            } else {
+                return current
+            }
+        }
+
+        focusedID = columns[targetIdx].id
+        return focusedID
+    }
+
+    /// Reorders the currently focused column left or right. Returns true if order changed.
+    @discardableResult
+    public mutating func moveFocused(_ direction: Direction, infiniteLoop: Bool) -> Bool {
+        guard columns.count > 1, let current = focusedID, let idx = index(of: current) else {
+            return false
+        }
+
+        switch direction {
+        case .left:
+            if idx > 0 {
+                columns.swapAt(idx, idx - 1)
+                return true
+            } else if infiniteLoop {
+                let col = columns.removeFirst()
+                columns.append(col)
+                return true
+            }
+            return false
+        case .right:
+            if idx + 1 < columns.count {
+                columns.swapAt(idx, idx + 1)
+                return true
+            } else if infiniteLoop {
+                let col = columns.removeLast()
+                columns.insert(col, at: 0)
+                return true
+            }
+            return false
+        }
+    }
+
+    /// Cycles the focused column deterministically to the next preset width ratio.
+    @discardableResult
+    public mutating func cycleFocusedWidth(
+        presets: [Double],
+        innerWidth: Double,
+        gap: Double
+    ) -> ColumnWidthSpec? {
+        guard !presets.isEmpty,
+              let current = focusedID,
+              let idx = index(of: current)
+        else { return nil }
+
+        let sorted = presets.sorted()
+        let col = columns[idx]
+
+        let nextRatio: Double
+        switch col.widthSpec {
+        case .fullWidth:
+            nextRatio = sorted[0]
+
+        case .proportion(let currentPreset):
+            // Step deterministically by preset index so min-width clamps never break cycling order.
+            if let matchedIdx = sorted.firstIndex(where: { abs($0 - currentPreset) < 0.005 }) {
+                nextRatio = sorted[(matchedIdx + 1) % sorted.count]
+            } else if let larger = sorted.first(where: { $0 > currentPreset + 0.015 }) {
+                nextRatio = larger
+            } else {
+                nextRatio = sorted[0]
+            }
+
+        case .appInitial(let initialWidth):
+            let effective = min(max(120, innerWidth), max(120, initialWidth))
+            let denominator = max(1.0, innerWidth - gap)
+            let currentRatio = effective / denominator
+            if let larger = sorted.first(where: { $0 > currentRatio + 0.015 }) {
+                nextRatio = larger
+            } else {
+                nextRatio = sorted[0]
+            }
+        }
+
+        columns[idx].widthSpec = .proportion(nextRatio)
+        columns[idx].previousWidthSpec = nil
+        return columns[idx].widthSpec
+    }
+
+    /// Toggles focused column between full available width and its previous width.
+    @discardableResult
+    public mutating func toggleFocusedFullWidth(defaultFallbackRatio: Double = 0.5) -> ColumnWidthSpec? {
+        guard let current = focusedID, let idx = index(of: current) else { return nil }
+
+        if case .fullWidth = columns[idx].widthSpec {
+            columns[idx].widthSpec = columns[idx].previousWidthSpec ?? .proportion(defaultFallbackRatio)
+            columns[idx].previousWidthSpec = nil
+        } else {
+            columns[idx].previousWidthSpec = columns[idx].widthSpec
+            columns[idx].widthSpec = .fullWidth
+        }
+        return columns[idx].widthSpec
+    }
+
+    /// Learns settled min/max width bounds when macOS clamps a window (such as System Settings
+    /// fixed at 740px or Music minimum 980px), keeping adjacent gaps exact without empty voids or overlaps.
+    @discardableResult
+    public mutating func recordSettledWidth(
+        id: WindowID,
+        observedWidth: Double,
+        requestedWidth: Double,
+        tolerance: Double = 6.0
+    ) -> Bool {
+        guard let idx = index(of: id), observedWidth >= 120 else { return false }
+        let roundedObserved = observedWidth.rounded()
+
+        if roundedObserved < requestedWidth - tolerance {
+            // Window refused to grow as wide as requested -> upper/fixed width limit.
+            if let existing = columns[idx].knownMaxWidth, abs(existing - roundedObserved) <= 1.0 {
+                return false
+            }
+            columns[idx].knownMaxWidth = roundedObserved
+            if let existingMin = columns[idx].knownMinWidth, existingMin > roundedObserved {
+                columns[idx].knownMinWidth = roundedObserved
+            }
+            return true
+        } else if roundedObserved > requestedWidth + tolerance {
+            // Window refused to shrink as narrow as requested -> lower/minimum width limit.
+            if let existing = columns[idx].knownMinWidth, abs(existing - roundedObserved) <= 1.0 {
+                return false
+            }
+            columns[idx].knownMinWidth = roundedObserved
+            if let existingMax = columns[idx].knownMaxWidth, existingMax < roundedObserved {
+                columns[idx].knownMaxWidth = roundedObserved
+            }
+            return true
+        } else {
+            // Window honored requestedWidth; relax outdated constraints if it moved beyond them.
+            var changed = false
+            if let existingMax = columns[idx].knownMaxWidth, roundedObserved > existingMax + tolerance {
+                columns[idx].knownMaxWidth = nil
+                changed = true
+            }
+            if let existingMin = columns[idx].knownMinWidth, roundedObserved < existingMin - tolerance {
+                columns[idx].knownMinWidth = nil
+                changed = true
+            }
+            return changed
+        }
+    }
+}
+
+/// Pure geometric layout solver for PaperStrip.
+public enum StripLayoutEngine {
+    /// Computes concrete pixel width for a column.
+    /// Proportions scale against `(innerWidth - gap)` so complementary ratios like
+    /// `0.5 + 0.5` or `0.38195 + 0.61804` plus one `gap` fill `innerWidth` seamlessly.
+    public static func resolveWidth(
+        for column: StripColumn,
+        innerWidth: Double,
+        gap: Double
+    ) -> Double {
+        let clampedInner = max(120, innerWidth)
+
+        var desired: Double
+        switch column.widthSpec {
+        case .fullWidth:
+            desired = clampedInner.rounded()
+        case .appInitial(let initial):
+            desired = min(clampedInner, max(120, initial)).rounded()
+        case .proportion(let ratio):
+            let clampedRatio = min(1.0, max(0.05, ratio))
+            if clampedRatio >= 0.999 {
+                desired = clampedInner.rounded()
+            } else {
+                let base = max(120, clampedInner - gap)
+                desired = min(clampedInner, max(120, (base * clampedRatio).rounded()))
+            }
+        }
+
+        if let maxW = column.knownMaxWidth {
+            desired = min(desired, maxW.rounded())
+        }
+        if let minW = column.knownMinWidth {
+            desired = max(desired, minW.rounded())
+        }
+        return min(clampedInner, max(120, desired)).rounded()
+    }
+
+    /// Computes a safe on-screen frame for rescuing parked or offscreen windows (e.g. on daemon quit).
+    public static func rescueFrame(
+        for currentFrame: Rect,
+        usableFrame: Rect,
+        minVisibleWidth: Double = 160
+    ) -> Rect? {
+        let overlapLeft = max(currentFrame.minX, usableFrame.minX)
+        let overlapRight = min(currentFrame.maxX, usableFrame.maxX)
+        let visibleWidth = max(0, overlapRight - overlapLeft)
+
+        let overlapTop = max(currentFrame.minY, usableFrame.minY)
+        let overlapBottom = min(currentFrame.maxY, usableFrame.maxY)
+        let visibleHeight = max(0, overlapBottom - overlapTop)
+
+        let requiredW = min(minVisibleWidth, max(80, currentFrame.width * 0.5))
+        let requiredH = min(120, max(60, currentFrame.height * 0.5))
+        if visibleWidth >= requiredW && visibleHeight >= requiredH {
+            return nil
+        }
+
+        let safeWidth = min(usableFrame.width, max(120, currentFrame.width)).rounded()
+        let safeHeight = min(usableFrame.height, max(120, currentFrame.height)).rounded()
+        let centeredX = (usableFrame.midX - safeWidth / 2.0).rounded()
+        let clampedX = min(usableFrame.maxX - safeWidth, max(usableFrame.minX, centeredX)).rounded()
+        let clampedY = usableFrame.minY.rounded()
+        return Rect(x: clampedX, y: clampedY, width: safeWidth, height: safeHeight)
+    }
+
+    /// Solves exact frames for every column in the strip.
+    /// The focused column is always strictly centered on `innerFrame.midX`.
+    public static func layout(
+        state: StripState,
+        usableFrame: Rect,
+        config: LayoutConfig
+    ) -> [ColumnPlacement] {
+        guard !state.columns.isEmpty else { return [] }
+
+        let innerFrame = usableFrame.inset(
+            top: config.outerTop,
+            bottom: config.outerBottom,
+            left: config.outerLeft,
+            right: config.outerRight
+        )
+        let gap = max(0, config.gap)
+        let parkingPx = min(32, max(1, config.parkingVisiblePx))
+
+        let focusedIdx: Int
+        if let fid = state.focusedID, let idx = state.index(of: fid) {
+            focusedIdx = idx
+        } else {
+            focusedIdx = 0
+        }
+
+        let widths = state.columns.map {
+            resolveWidth(for: $0, innerWidth: innerFrame.width, gap: gap)
+        }
+
+        var xs = Array(repeating: 0.0, count: state.columns.count)
+        let focusedWidth = widths[focusedIdx]
+        xs[focusedIdx] = (innerFrame.midX - focusedWidth / 2.0).rounded()
+
+        // Lay out columns to the left of focused column.
+        if focusedIdx > 0 {
+            for i in stride(from: focusedIdx - 1, through: 0, by: -1) {
+                xs[i] = (xs[i + 1] - gap - widths[i]).rounded()
+            }
+        }
+
+        // Lay out columns to the right of focused column.
+        if focusedIdx + 1 < state.columns.count {
+            for i in (focusedIdx + 1)..<state.columns.count {
+                xs[i] = (xs[i - 1] + widths[i - 1] + gap).rounded()
+            }
+        }
+
+        return state.columns.enumerated().map { index, column in
+            let w = widths[index]
+            let logical = Rect(
+                x: xs[index],
+                y: innerFrame.y.rounded(),
+                width: w,
+                height: innerFrame.height.rounded()
+            )
+
+            let target: Rect
+            let visibility: ColumnVisibility
+            if index == focusedIdx {
+                target = logical
+                visibility = .focused
+            } else if logical.maxX <= innerFrame.minX + parkingPx {
+                // Entirely off left edge -> park with `parkingPx` sliver inside left display edge.
+                let parkedX = (usableFrame.minX - w + parkingPx).rounded()
+                target = Rect(x: parkedX, y: logical.y, width: w, height: logical.height)
+                visibility = .parkedLeft
+            } else if logical.minX >= innerFrame.maxX - parkingPx {
+                // Entirely off right edge -> park with `parkingPx` sliver inside right display edge.
+                let parkedX = (usableFrame.maxX - parkingPx).rounded()
+                target = Rect(x: parkedX, y: logical.y, width: w, height: logical.height)
+                visibility = .parkedRight
+            } else {
+                target = logical
+                visibility = .visible
+            }
+
+            return ColumnPlacement(
+                id: column.id,
+                columnIndex: index + 1,
+                logicalFrame: logical,
+                targetFrame: target,
+                visibility: visibility
+            )
+        }
+    }
+}
