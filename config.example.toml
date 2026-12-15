@@ -31,9 +31,9 @@ parking_visible_px = 1
 move_mouse_to_focused = false
 
 [animation]
-# Reserved for future animated transitions. MVP uses instant switching for lowest latency.
-enabled = false
-duration_ms = 140
+# Smooth finite-duration ease-out transitions synced to display refresh rate (VSync).
+enabled = true
+duration_ms = 180
 
 [hotkeys]
 # Only hotkeys defined here are registered globally; all other keys are untouched.

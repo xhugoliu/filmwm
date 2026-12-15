@@ -65,7 +65,7 @@ public struct AnimationConfig: Codable, Equatable, Sendable {
     public var enabled: Bool
     public var durationMs: Int
 
-    public init(enabled: Bool = false, durationMs: Int = 140) {
+    public init(enabled: Bool = true, durationMs: Int = 180) {
         self.enabled = enabled
         self.durationMs = durationMs
     }
@@ -275,8 +275,8 @@ public struct PaperStripConfig: Codable, Equatable, Sendable {
         move_mouse_to_focused = false
 
         [animation]
-        enabled = false
-        duration_ms = 140
+        enabled = true
+        duration_ms = 180
 
         [hotkeys]
         focus_left = "Control+Option+B"
