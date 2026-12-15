@@ -10,14 +10,183 @@ final class AXWindowWriter: @unchecked Sendable {
         let pid: pid_t
         let element: AXElementBox
         let targetFrame: Rect
+        let previousFrame: Rect?
+        let positionOnly: Bool
+        let isIntermediate: Bool
+
+        init(
+            generation: UInt64,
+            windowID: WindowID,
+            pid: pid_t,
+            element: AXElementBox,
+            targetFrame: Rect,
+            previousFrame: Rect? = nil,
+            positionOnly: Bool = false,
+            isIntermediate: Bool = false
+        ) {
+            self.generation = generation
+            self.windowID = windowID
+            self.pid = pid
+            self.element = element
+            self.targetFrame = targetFrame
+            self.previousFrame = previousFrame
+            self.positionOnly = positionOnly
+            self.isIntermediate = isIntermediate
+        }
     }
 
     private let lock = NSLock()
     private var queuesByPID: [pid_t: DispatchQueue] = [:]
     private var pendingByWindow: [WindowID: WriteJob] = [:]
     private var scheduledPIDs: Set<pid_t> = []
+    private var enhancedSuppressedPIDs: Set<pid_t> = []
 
     var onJobCompleted: (@Sendable (UInt64, WindowID, Rect, Rect) -> Void)?
+
+    /// Persistently disables `AXEnhancedUserInterface` for managed tiling PIDs so Chromium/Electron/AppKit
+    /// apps never stall for 30-40ms on Frame 1 or double-animate AXPosition calls.
+    /// Restored cleanly on `endAnimationSession()` (called on shutdown / animation disable).
+    func ensureEnhancedUISuppressed(for pids: Set<pid_t>) {
+        var toDisable: [(pid_t, DispatchQueue)] = []
+
+        lock.lock()
+        for pid in pids {
+            let queue: DispatchQueue
+            if let existing = queuesByPID[pid] {
+                queue = existing
+            } else {
+                queue = DispatchQueue(
+                    label: "io.github.paperstrip.axwriter.pid.\(pid)",
+                    qos: .userInteractive
+                )
+                queuesByPID[pid] = queue
+            }
+            if !enhancedSuppressedPIDs.contains(pid) {
+                enhancedSuppressedPIDs.insert(pid)
+                toDisable.append((pid, queue))
+            }
+        }
+        lock.unlock()
+
+        for (pid, queue) in toDisable {
+            queue.async { [weak self] in
+                let wasEnabled = AXBridge.disableEnhancedUserInterface(for: pid)
+                if !wasEnabled {
+                    self?.lock.lock()
+                    self?.enhancedSuppressedPIDs.remove(pid)
+                    self?.lock.unlock()
+                }
+            }
+        }
+    }
+
+    /// Unconditionally sends `AXEnhancedUserInterface = false` on the given PIDs' queues
+    /// (single ~0.05ms AX write per PID, bypassing stale cache because macOS 27 / Electron
+    /// can silently flip `AXEnhancedUserInterface` back to `true` upon `app.activate()`).
+    func forceDisableEnhancedUI(for pids: Set<pid_t>) {
+        var targets: [(pid_t, DispatchQueue)] = []
+
+        lock.lock()
+        for pid in pids {
+            let queue: DispatchQueue
+            if let existing = queuesByPID[pid] {
+                queue = existing
+            } else {
+                queue = DispatchQueue(
+                    label: "io.github.paperstrip.axwriter.pid.\(pid)",
+                    qos: .userInteractive
+                )
+                queuesByPID[pid] = queue
+            }
+            enhancedSuppressedPIDs.insert(pid)
+            targets.append((pid, queue))
+        }
+        lock.unlock()
+
+        for (pid, queue) in targets {
+            queue.async {
+                AXBridge.forceDisableEnhancedUserInterface(for: pid)
+            }
+        }
+    }
+
+    /// Re-asserts `AXEnhancedUserInterface = false` immediately and again after activation settles.
+    func reassertEnhancedUISuppressed(for pid: pid_t) {
+        forceDisableEnhancedUI(for: [pid])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.forceDisableEnhancedUI(for: [pid])
+        }
+    }
+
+    /// Restores `AXEnhancedUserInterface` for all PIDs suppressed by PaperStrip (called on shutdown).
+    func restoreAllEnhancedUI() {
+        var toRestore: [(pid_t, DispatchQueue)] = []
+
+        lock.lock()
+        for pid in enhancedSuppressedPIDs {
+            if let queue = queuesByPID[pid] {
+                toRestore.append((pid, queue))
+            }
+        }
+        enhancedSuppressedPIDs.removeAll()
+        lock.unlock()
+
+        for (pid, queue) in toRestore {
+            queue.async {
+                AXBridge.restoreEnhancedUserInterface(for: pid)
+            }
+        }
+    }
+
+    /// Executes a synchronized animation frame batch in parallel across per-PID queues
+    /// with per-window coalescing: if a PID was briefly busy (e.g. during app activation),
+    /// older superseded frames are automatically dropped so it jumps directly to the freshest
+    /// synchronized strip position instead of replaying stale frames in slow motion.
+    func executeFrameBatch(
+        _ jobs: [WriteJob],
+        onBatchFinished: @escaping @Sendable () -> Void
+    ) {
+        guard !jobs.isEmpty else {
+            onBatchFinished()
+            return
+        }
+
+        var pidsToSchedule: [(pid_t, DispatchQueue)] = []
+
+        lock.lock()
+        for job in jobs {
+            // Overwrite any unstarted older job for this window (coalescing!).
+            pendingByWindow[job.windowID] = job
+            let queue: DispatchQueue
+            if let existing = queuesByPID[job.pid] {
+                queue = existing
+            } else {
+                queue = DispatchQueue(
+                    label: "io.github.paperstrip.axwriter.pid.\(job.pid)",
+                    qos: .userInteractive
+                )
+                queuesByPID[job.pid] = queue
+            }
+            if !scheduledPIDs.contains(job.pid) {
+                scheduledPIDs.insert(job.pid)
+                pidsToSchedule.append((job.pid, queue))
+            }
+        }
+        lock.unlock()
+
+        let group = DispatchGroup()
+        for (pid, queue) in pidsToSchedule {
+            group.enter()
+            queue.async { [weak self] in
+                defer { group.leave() }
+                self?.drainLoop(for: pid)
+            }
+        }
+
+        group.notify(queue: .main) {
+            onBatchFinished()
+        }
+    }
 
     func enqueue(_ jobs: [WriteJob]) {
         guard !jobs.isEmpty else { return }
@@ -50,11 +219,15 @@ final class AXWindowWriter: @unchecked Sendable {
         pendingByWindow = pendingByWindow.filter { $0.value.pid != pid }
         queuesByPID.removeValue(forKey: pid)
         scheduledPIDs.remove(pid)
+        enhancedSuppressedPIDs.remove(pid)
         lock.unlock()
     }
 
-    /// Cancels all queued (not-yet-started) writes and waits briefly for active per-PID queues to drain.
+    /// Cancels all queued (not-yet-started) writes, restores any suppressed Enhanced UI flags,
+    /// and waits briefly for active per-PID queues to drain.
     func cancelAllAndDrain() {
+        restoreAllEnhancedUI()
+
         lock.lock()
         pendingByWindow.removeAll()
         let queues = Array(queuesByPID.values)
@@ -103,8 +276,25 @@ final class AXWindowWriter: @unchecked Sendable {
             lock.unlock()
 
             for job in batch {
-                if let observed = AXBridge.applyFrame(job.targetFrame, to: job.element.element, pid: job.pid) {
-                    onJobCompleted?(job.generation, job.windowID, job.targetFrame, observed)
+                if job.isIntermediate {
+                    AXBridge.applyAnimationStep(
+                        job.targetFrame,
+                        previousFrame: job.previousFrame,
+                        to: job.element.element,
+                        positionOnly: job.positionOnly
+                    )
+                } else {
+                    lock.lock()
+                    let suppressed = enhancedSuppressedPIDs.contains(job.pid)
+                    lock.unlock()
+                    if let observed = AXBridge.applyFrame(
+                        job.targetFrame,
+                        to: job.element.element,
+                        pid: job.pid,
+                        manageEnhancedUI: !suppressed
+                    ) {
+                        onJobCompleted?(job.generation, job.windowID, job.targetFrame, observed)
+                    }
                 }
             }
         }

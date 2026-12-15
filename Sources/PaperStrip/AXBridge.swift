@@ -89,26 +89,89 @@ enum AXBridge {
         return AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, axVal) == .success
     }
 
+    /// Disables `AXEnhancedUserInterface` on an app PID if currently enabled.
+    /// Returns `true` if it was previously enabled and should be restored later.
+    @discardableResult
+    static func disableEnhancedUserInterface(for pid: pid_t) -> Bool {
+        let appElement = AXUIElementCreateApplication(pid)
+        let wasEnabled = copyBoolAttribute("AXEnhancedUserInterface", from: appElement)
+        if wasEnabled {
+            _ = AXUIElementSetAttributeValue(
+                appElement,
+                "AXEnhancedUserInterface" as CFString,
+                kCFBooleanFalse
+            )
+        }
+        return wasEnabled
+    }
+
+    /// Unconditionally sets `AXEnhancedUserInterface = false` on a PID (single 0.05ms AX write,
+    /// no read round-trip). Prevents macOS 27 / Electron from silently re-enabling slow AX animation
+    /// after `app.activate()`.
+    static func forceDisableEnhancedUserInterface(for pid: pid_t) {
+        let appElement = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetAttributeValue(
+            appElement,
+            "AXEnhancedUserInterface" as CFString,
+            kCFBooleanFalse
+        )
+    }
+
+    static func restoreEnhancedUserInterface(for pid: pid_t) {
+        let appElement = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetAttributeValue(
+            appElement,
+            "AXEnhancedUserInterface" as CFString,
+            kCFBooleanTrue
+        )
+    }
+
+    /// Ultra-low-overhead AX write for intermediate VSync animation frames (no readback round-trip).
+    /// Slides use a single `kAXPositionAttribute` write; resizes choose position/size order without stalling.
+    static func applyAnimationStep(
+        _ target: Rect,
+        previousFrame: Rect?,
+        to element: AXUIElement,
+        positionOnly: Bool
+    ) {
+        if positionOnly {
+            _ = setPosition(target.origin, of: element)
+            return
+        }
+
+        let isExpanding = previousFrame.map {
+            target.width > $0.width + 0.5 || target.height > $0.height + 0.5
+        } ?? true
+
+        if isExpanding {
+            _ = setPosition(target.origin, of: element)
+            _ = setSize(target.size, of: element)
+        } else {
+            _ = setSize(target.size, of: element)
+            _ = setPosition(target.origin, of: element)
+        }
+    }
+
     /// Applies target Quartz frame to an AX window element atomically:
-    /// - Temporarily disables `AXEnhancedUserInterface` during the write so Chromium/Electron/AppKit
+    /// - Optionally disables `AXEnhancedUserInterface` during the write so Chromium/Electron/AppKit
     ///   windows do not animate or lag behind rapid keyboard resizes.
     /// - Uses position-before-size when expanding (prevents right-edge clamping on full-width toggle)
     ///   and size-before-position when shrinking.
-    static func applyFrame(_ target: Rect, to element: AXUIElement, pid: pid_t) -> Rect? {
+    static func applyFrame(
+        _ target: Rect,
+        to element: AXUIElement,
+        pid: pid_t,
+        manageEnhancedUI: Bool = true
+    ) -> Rect? {
         let current = readFrame(of: element)
         if let current, current.isApproximatelyEqual(to: target, tolerance: 1.0) {
             return current
         }
 
-        let appElement = AXUIElementCreateApplication(pid)
-        let enhancedAttr = "AXEnhancedUserInterface" as CFString
-        let wasEnhanced = copyBoolAttribute("AXEnhancedUserInterface", from: appElement)
-        if wasEnhanced {
-            _ = AXUIElementSetAttributeValue(appElement, enhancedAttr, kCFBooleanFalse)
-        }
+        let wasEnhanced = manageEnhancedUI ? disableEnhancedUserInterface(for: pid) : false
         defer {
             if wasEnhanced {
-                _ = AXUIElementSetAttributeValue(appElement, enhancedAttr, kCFBooleanTrue)
+                restoreEnhancedUserInterface(for: pid)
             }
         }
 

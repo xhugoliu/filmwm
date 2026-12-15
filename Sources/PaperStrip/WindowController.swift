@@ -8,7 +8,8 @@ final class WindowController {
     private var config: PaperStripConfig
     private let configWatcher: ConfigWatcher
     private let writer = AXWindowWriter()
-    private let animator: any LayoutAnimator = InstantLayoutAnimator()
+    private let instantAnimator = InstantLayoutAnimator()
+    private let springAnimator = DisplayLinkAnimator()
     private var hotkeyManager: HotkeyManager?
     private var ipcServer: IPCServer?
 
@@ -28,6 +29,11 @@ final class WindowController {
     private var jobObservedWidths: [WindowID: Double] = [:]
     private var currentGenerationAllowsVerification: Bool = false
     private var currentGenerationUsableFrame: Rect?
+    private var pendingFocusTargetID: WindowID?
+
+    private let syncQueue = DispatchQueue(label: "io.github.paperstrip.sync", qos: .userInitiated)
+    private var isSyncInFlight: Bool = false
+    private var pendingSyncReason: String?
 
     init(configPath: String) {
         self.config = PaperStripConfig()
@@ -46,6 +52,13 @@ final class WindowController {
                     observed: observed
                 )
             }
+        }
+
+        self.springAnimator.onFrameBatch = { [weak self] generation, updates, done in
+            self?.applyAnimationBatch(generation: generation, updates: updates, onBatchDone: done)
+        }
+        self.springAnimator.onSettled = { [weak self] generation in
+            self?.handleAnimationSettled(generation: generation)
         }
     }
 
@@ -75,8 +88,10 @@ final class WindowController {
     func shutdown() {
         syncDebounceWorkItem?.cancel()
         settleCheckWorkItem?.cancel()
+        pendingFocusTargetID = nil
         trustPollTimer?.invalidate()
         trustPollTimer = nil
+        springAnimator.stop()
         hotkeyManager?.stop()
         hotkeyManager = nil
         configWatcher.stopWatching()
@@ -160,21 +175,36 @@ final class WindowController {
     }
 
     private func relayoutAndFocus(targetID: WindowID, usableFrame: Rect) {
-        suppressedExternalFocusUntil = Date().addingTimeInterval(0.25)
-        relayout(usableFrame: usableFrame)
-
-        if let record = liveWindows[targetID] {
-            let warpCenter: Point?
-            if config.focus.moveMouseToFocused, let placement = lastPlacements[targetID] {
-                warpCenter = Point(x: placement.targetFrame.midX, y: placement.targetFrame.midY)
-            } else {
-                warpCenter = nil
-            }
-            AXBridge.focusWindow(element: record.element, pid: record.metadata.pid, warpMouseTo: warpCenter)
+        suppressedExternalFocusUntil = Date().addingTimeInterval(0.35)
+        if config.animation.enabled {
+            // Defer app.activate() until the ~190ms slide settles so macOS app activation
+            // never stalls the target window's AX thread mid-animation (keeps all 4 visible
+            // windows moving in strict lockstep, and skips activating skipped-over apps).
+            pendingFocusTargetID = targetID
+            relayout(usableFrame: usableFrame)
+        } else {
+            pendingFocusTargetID = nil
+            relayout(usableFrame: usableFrame)
+            focusTargetWindow(targetID)
         }
     }
 
-    private func relayout(usableFrame: Rect, allowConstraintVerification: Bool = true) {
+    private func focusTargetWindow(_ targetID: WindowID) {
+        guard let record = liveWindows[targetID] else { return }
+        let warpCenter: Point?
+        if config.focus.moveMouseToFocused, let placement = lastPlacements[targetID] {
+            warpCenter = Point(x: placement.targetFrame.midX, y: placement.targetFrame.midY)
+        } else {
+            warpCenter = nil
+        }
+        AXBridge.focusWindow(element: record.element, pid: record.metadata.pid, warpMouseTo: warpCenter)
+    }
+
+    private func relayout(
+        usableFrame: Rect,
+        animated: Bool = true,
+        allowConstraintVerification: Bool = true
+    ) {
         layoutGeneration &+= 1
         let gen = layoutGeneration
         settleCheckWorkItem?.cancel()
@@ -195,12 +225,43 @@ final class WindowController {
         }
         lastPlacements = newPlacements
 
+        if animated && config.animation.enabled {
+            pendingJobsInGeneration = 0
+            // Unconditionally enforce AXEnhancedUserInterface = false across participating PIDs
+            // (0.05ms/PID) because macOS 27 / Electron may silently flip it back to true on activation.
+            let allPIDs = Set(placements.compactMap { liveWindows[$0.id]?.metadata.pid })
+            if !allPIDs.isEmpty {
+                writer.forceDisableEnhancedUI(for: allPIDs)
+            }
+            springAnimator.animate(
+                generation: gen,
+                to: placements,
+                usableFrame: usableFrame,
+                parkingVisiblePx: config.layout.parkingVisiblePx,
+                durationMs: config.animation.durationMs
+            )
+            return
+        }
+
+        // Instant delivery (startup, rescue alignment, or `animation.enabled = false`).
+        springAnimator.syncStatic(
+            placements: placements,
+            usableFrame: usableFrame,
+            parkingVisiblePx: config.layout.parkingVisiblePx
+        )
+        if config.animation.enabled {
+            let allPIDs = Set(placements.compactMap { liveWindows[$0.id]?.metadata.pid })
+            if !allPIDs.isEmpty {
+                writer.ensureEnhancedUISuppressed(for: allPIDs)
+            }
+        }
+
         let liveMap = liveWindows
         let writer = self.writer
         let prevFrames = lastAppliedFrames
         pendingJobsInGeneration = placements.reduce(0) { $0 + (liveMap[$1.id] != nil ? 1 : 0) }
 
-        animator.deliver(from: prevFrames, to: placements) { targets in
+        instantAnimator.deliver(from: prevFrames, to: placements) { targets in
             var jobs: [AXWindowWriter.WriteJob] = []
             jobs.reserveCapacity(targets.count)
             for (wid, frame) in targets {
@@ -223,8 +284,60 @@ final class WindowController {
         }
 
         if allowConstraintVerification {
-            // Fallback timer in case a slow app delays completion; reset to 160ms once all jobs finish.
             scheduleSettledConstraintCheck(for: gen, usableFrame: usableFrame, delay: 0.45)
+        }
+    }
+
+    private func applyAnimationBatch(
+        generation: UInt64,
+        updates: [AnimationFrameUpdate],
+        onBatchDone: @escaping @MainActor () -> Void
+    ) {
+        guard generation == layoutGeneration else {
+            onBatchDone()
+            return
+        }
+        var jobs: [AXWindowWriter.WriteJob] = []
+        jobs.reserveCapacity(updates.count)
+
+        for u in updates {
+            guard let record = liveWindows[u.windowID] else { continue }
+            let prev = lastAppliedFrames[u.windowID]
+            lastAppliedFrames[u.windowID] = u.frame
+            jobs.append(
+                AXWindowWriter.WriteJob(
+                    generation: generation,
+                    windowID: u.windowID,
+                    pid: record.metadata.pid,
+                    element: record.element,
+                    targetFrame: u.frame,
+                    previousFrame: prev,
+                    positionOnly: u.positionOnly,
+                    isIntermediate: !u.isFinal
+                )
+            )
+        }
+        writer.executeFrameBatch(jobs) {
+            Task { @MainActor in
+                onBatchDone()
+            }
+        }
+    }
+
+    private func handleAnimationSettled(generation: UInt64) {
+        guard generation == layoutGeneration else { return }
+
+        if let targetID = pendingFocusTargetID {
+            pendingFocusTargetID = nil
+            suppressedExternalFocusUntil = Date().addingTimeInterval(0.20)
+            focusTargetWindow(targetID)
+            if let pid = liveWindows[targetID]?.metadata.pid {
+                writer.reassertEnhancedUISuppressed(for: pid)
+            }
+        }
+
+        if currentGenerationAllowsVerification, let usable = currentGenerationUsableFrame {
+            scheduleSettledConstraintCheck(for: generation, usableFrame: usable, delay: 0.18)
         }
     }
 
@@ -243,6 +356,7 @@ final class WindowController {
             pendingJobsInGeneration -= 1
         }
         if pendingJobsInGeneration == 0,
+           !springAnimator.isAnimating,
            currentGenerationAllowsVerification,
            let usable = currentGenerationUsableFrame
         {
@@ -252,7 +366,7 @@ final class WindowController {
 
     /// Runs once after a layout generation has completely finished and settled to detect genuine
     /// fixed-width or min-width constrained windows (e.g. macOS System Settings or Music)
-    /// without reacting to transient mid-resize frames.
+    /// without blocking the main thread or reacting to transient mid-resize frames.
     private func scheduleSettledConstraintCheck(
         for generation: UInt64,
         usableFrame: Rect,
@@ -260,34 +374,49 @@ final class WindowController {
     ) {
         settleCheckWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            guard let self, self.layoutGeneration == generation else { return }
-            var anyConstraintUpdated = false
-            for (wid, placement) in self.lastPlacements {
-                guard let record = self.liveWindows[wid],
-                      let actual = AXBridge.readFrame(of: record.element.element)
-                else { continue }
-                self.lastAppliedFrames[wid] = actual
+            guard let self,
+                  self.layoutGeneration == generation,
+                  !self.springAnimator.isAnimating
+            else { return }
 
-                // Only treat a width mismatch as a genuine OS/app constraint if the window width
-                // has stopped moving since the AX write finished (avoids false locks during slow resizes).
-                if let writeObserved = self.jobObservedWidths[wid],
-                   abs(actual.width - writeObserved) > 2.5
-                {
-                    continue
-                }
-
-                if self.stripState.recordSettledWidth(
-                    id: wid,
-                    observedWidth: actual.width,
-                    requestedWidth: placement.targetFrame.width,
-                    tolerance: 6.0
-                ) {
-                    anyConstraintUpdated = true
-                }
+            let candidates: [(WindowID, AXElementBox, Double, Double?)] = self.lastPlacements.compactMap { wid, placement in
+                guard let record = self.liveWindows[wid] else { return nil }
+                return (wid, record.element, placement.targetFrame.width, self.jobObservedWidths[wid])
             }
-            if anyConstraintUpdated {
-                // Re-align neighbors once without scheduling another verification loop.
-                self.relayout(usableFrame: usableFrame, allowConstraintVerification: false)
+            guard !candidates.isEmpty else { return }
+
+            self.syncQueue.async { [weak self] in
+                var observations: [(WindowID, Rect, Double, Double?)] = []
+                observations.reserveCapacity(candidates.count)
+                for (wid, box, reqW, writeObs) in candidates {
+                    if let actual = AXBridge.readFrame(of: box.element) {
+                        observations.append((wid, actual, reqW, writeObs))
+                    }
+                }
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.layoutGeneration == generation,
+                          !self.springAnimator.isAnimating
+                    else { return }
+                    var anyConstraintUpdated = false
+                    for (wid, actual, requestedWidth, writeObserved) in observations {
+                        self.lastAppliedFrames[wid] = actual
+                        if let writeObserved, abs(actual.width - writeObserved) > 2.5 {
+                            continue
+                        }
+                        if self.stripState.recordSettledWidth(
+                            id: wid,
+                            observedWidth: actual.width,
+                            requestedWidth: requestedWidth,
+                            tolerance: 6.0
+                        ) {
+                            anyConstraintUpdated = true
+                        }
+                    }
+                    if anyConstraintUpdated {
+                        self.relayout(usableFrame: usableFrame, animated: true, allowConstraintVerification: false)
+                    }
+                }
             }
         }
         settleCheckWorkItem = item
@@ -331,63 +460,140 @@ final class WindowController {
 
     // MARK: - Window Synchronization
 
-    private func scheduleSync(delay: TimeInterval = 0.05) {
+    private func scheduleSync(delay: TimeInterval = 0.06) {
         syncDebounceWorkItem?.cancel()
+        let effectiveDelay = springAnimator.isAnimating ? max(delay, 0.22) : delay
         let item = DispatchWorkItem { [weak self] in
             self?.syncAllWindows(reason: "event")
         }
         syncDebounceWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + effectiveDelay, execute: item)
     }
 
+    private struct AppSnapshot: Sendable {
+        let pid: pid_t
+        let bundleID: String
+        let appName: String
+    }
+
+    /// Enumerates all regular applications' AX windows off the main thread (eliminating ~150ms
+    /// main-thread stalls that would otherwise freeze VSync animation frames), then reconciles
+    /// strip state on `@MainActor` and only triggers relayout when topology or focus actually changed.
     private func syncAllWindows(reason: String) {
         guard AXBridge.isAccessibilityTrusted(prompt: false) else { return }
 
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let runningApps = NSWorkspace.shared.runningApplications.filter {
-            $0.activationPolicy == .regular && !$0.isHidden && $0.processIdentifier != ownPID
+        if springAnimator.isAnimating && reason == "event" {
+            scheduleSync(delay: 0.22)
+            return
         }
 
-        var discoveredTiled: [WindowID: LiveWindowRecord] = [:]
-        var discoveredFloating: Set<WindowID> = []
-        var allLive: [WindowID: LiveWindowRecord] = [:]
+        if isSyncInFlight {
+            pendingSyncReason = reason
+            return
+        }
+        isSyncInFlight = true
 
-        for app in runningApps {
-            let pid = app.processIdentifier
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let apps: [AppSnapshot] = NSWorkspace.shared.runningApplications.compactMap { app in
+            guard app.activationPolicy == .regular,
+                  !app.isHidden,
+                  app.processIdentifier != ownPID
+            else { return nil }
             let bundleID = app.bundleIdentifier ?? ""
-            let appName = app.localizedName ?? bundleID
-            let records = AXBridge.enumerateWindows(pid: pid, bundleID: bundleID, appName: appName)
+            return AppSnapshot(
+                pid: app.processIdentifier,
+                bundleID: bundleID,
+                appName: app.localizedName ?? bundleID
+            )
+        }
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let rules = config.rules
 
-            for record in records {
-                let disposition = RuleEngine.evaluate(record.metadata, rules: config.rules)
+        final class SyncCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            var tiled: [WindowID: LiveWindowRecord] = [:]
+            var floating: Set<WindowID> = []
+            var all: [WindowID: LiveWindowRecord] = [:]
+
+            func record(_ rec: LiveWindowRecord, disposition: WindowDisposition) {
+                lock.lock()
                 switch disposition {
                 case .tile:
-                    discoveredTiled[record.metadata.windowID] = record
-                    allLive[record.metadata.windowID] = record
+                    tiled[rec.metadata.windowID] = rec
+                    all[rec.metadata.windowID] = rec
                 case .float:
-                    discoveredFloating.insert(record.metadata.windowID)
-                    allLive[record.metadata.windowID] = record
+                    floating.insert(rec.metadata.windowID)
+                    all[rec.metadata.windowID] = rec
                 case .ignore:
                     break
                 }
+                lock.unlock()
             }
         }
 
+        syncQueue.async { [weak self] in
+            let collector = SyncCollector()
+
+            // Enumerate each app in parallel so total scan takes ~max(app) instead of sum(apps).
+            DispatchQueue.concurrentPerform(iterations: apps.count) { idx in
+                let app = apps[idx]
+                let records = AXBridge.enumerateWindows(
+                    pid: app.pid,
+                    bundleID: app.bundleID,
+                    appName: app.appName
+                )
+                for record in records {
+                    let disposition = RuleEngine.evaluate(record.metadata, rules: rules)
+                    collector.record(record, disposition: disposition)
+                }
+            }
+
+            let activeFrontWindowID = frontPID.flatMap { AXBridge.focusedWindowID(for: $0) }
+            let finalTiled = collector.tiled
+            let finalFloating = collector.floating
+            let finalAll = collector.all
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isSyncInFlight = false
+                self.applySyncSnapshot(
+                    reason: reason,
+                    discoveredTiled: finalTiled,
+                    discoveredFloating: finalFloating,
+                    allLive: finalAll,
+                    activeFrontWindowID: activeFrontWindowID
+                )
+                if let nextReason = self.pendingSyncReason {
+                    self.pendingSyncReason = nil
+                    self.syncAllWindows(reason: nextReason)
+                }
+            }
+        }
+    }
+
+    private func applySyncSnapshot(
+        reason: String,
+        discoveredTiled: [WindowID: LiveWindowRecord],
+        discoveredFloating: Set<WindowID>,
+        allLive: [WindowID: LiveWindowRecord],
+        activeFrontWindowID: WindowID?
+    ) {
         liveWindows = allLive
         floatingWindowIDs = discoveredFloating
+
+        var topologyChanged = false
 
         // Remove stale columns no longer present or now floating.
         let existingIDs = stripState.columns.map(\.id)
         for wid in existingIDs where discoveredTiled[wid] == nil {
-            stripState.removeWindow(id: wid)
+            if stripState.removeWindow(id: wid) {
+                topologyChanged = true
+            }
             lastAppliedFrames.removeValue(forKey: wid)
         }
 
         // Insert newly discovered windows cleanly.
         let wasEmpty = stripState.isEmpty
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let activeFrontWindowID = frontApp.flatMap { AXBridge.focusedWindowID(for: $0.processIdentifier) }
-
         let newIDs = discoveredTiled.keys
             .filter { stripState.index(of: $0) == nil }
             .sorted { lhs, rhs in
@@ -398,6 +604,7 @@ final class WindowController {
 
         for wid in newIDs {
             guard let record = discoveredTiled[wid] else { continue }
+            topologyChanged = true
             stripState.insertWindow(
                 id: wid,
                 initialWidth: record.metadata.frame.width,
@@ -409,20 +616,35 @@ final class WindowController {
         }
 
         // Synchronize external focus changes (Cmd+Tab, clicking a window, opening a new window).
+        var focusChanged = false
         if Date() >= suppressedExternalFocusUntil,
+           !springAnimator.isAnimating,
            let frontWID = activeFrontWindowID,
-           stripState.index(of: frontWID) != nil
+           stripState.index(of: frontWID) != nil,
+           stripState.focusedID != frontWID
         {
             stripState.focus(id: frontWID)
+            focusChanged = true
+        }
+
+        let forceRelayout = (reason == "startup" || reason == "trust-granted" || reason == "config-reload" || reason == "display")
+        guard topologyChanged || focusChanged || forceRelayout else {
+            return
         }
 
         if let display = AXBridge.primaryDisplaySnapshot(layout: config.layout) {
-            relayout(usableFrame: display.usableFrame)
+            let shouldAnimate = (reason != "startup" && reason != "trust-granted")
+            relayout(usableFrame: display.usableFrame, animated: shouldAnimate)
         }
     }
 
     private func applyConfig(_ newConfig: PaperStripConfig) {
         config = newConfig
+        springAnimator.updateDurationMs(newConfig.animation.durationMs)
+        if !newConfig.animation.enabled {
+            springAnimator.stop()
+            writer.restoreAllEnhancedUI()
+        }
         hotkeyManager?.update(hotkeys: newConfig.hotkeys)
         syncAllWindows(reason: "config-reload")
     }
@@ -495,6 +717,11 @@ final class WindowController {
     }
 
     @objc private func handleAppActivated(_ note: Notification) {
+        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+           config.animation.enabled
+        {
+            writer.reassertEnhancedUISuppressed(for: app.processIdentifier)
+        }
         if Date() < suppressedExternalFocusUntil {
             return
         }
@@ -518,7 +745,7 @@ final class WindowController {
     }
 
     @objc private func handleDisplayChanged(_ note: Notification) {
-        scheduleSync(delay: 0.2)
+        syncAllWindows(reason: "display")
     }
 
     private func attachObserversToRunningApps() {
@@ -570,10 +797,12 @@ final class WindowController {
     }
 
     private func handleAXNotification(_ notification: String) {
-        if notification == kAXFocusedWindowChangedNotification && Date() < suppressedExternalFocusUntil {
+        if notification == kAXFocusedWindowChangedNotification
+            && (Date() < suppressedExternalFocusUntil || springAnimator.isAnimating)
+        {
             return
         }
-        scheduleSync(delay: 0.05)
+        scheduleSync(delay: 0.06)
     }
 
     // MARK: - IPC
