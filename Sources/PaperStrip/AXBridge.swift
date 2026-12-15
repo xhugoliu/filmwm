@@ -1,0 +1,253 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+import PaperStripCore
+
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(
+    _ element: AXUIElement,
+    _ outWindowID: UnsafeMutablePointer<CGWindowID>
+) -> AXError
+
+/// Thread-safe box around CoreFoundation's `AXUIElement`.
+final class AXElementBox: @unchecked Sendable {
+    let element: AXUIElement
+
+    init(_ element: AXUIElement) {
+        self.element = element
+    }
+}
+
+struct LiveWindowRecord: Sendable {
+    let metadata: WindowMetadata
+    let element: AXElementBox
+}
+
+enum AXBridge {
+    static func isAccessibilityTrusted(prompt: Bool) -> Bool {
+        let key = "AXTrustedCheckOptionPrompt" as CFString
+        let options = [key: prompt ? kCFBooleanTrue! : kCFBooleanFalse!] as CFDictionary
+        return AXIsProcessTrustedWithOptions(options)
+    }
+
+    static func windowID(for element: AXUIElement) -> WindowID? {
+        var wid: CGWindowID = 0
+        let err = _AXUIElementGetWindow(element, &wid)
+        if err == .success, wid != 0 {
+            return wid
+        }
+        return nil
+    }
+
+    static func copyStringAttribute(_ attribute: String, from element: AXUIElement) -> String? {
+        var value: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+        guard err == .success else { return nil }
+        return value as? String
+    }
+
+    static func copyBoolAttribute(_ attribute: String, from element: AXUIElement) -> Bool {
+        var value: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+        guard err == .success else { return false }
+        return (value as? Bool) ?? ((value as? NSNumber)?.boolValue ?? false)
+    }
+
+    static func readFrame(of element: AXUIElement) -> Rect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posVal = posRef, CFGetTypeID(posVal) == AXValueGetTypeID(),
+              let sizeVal = sizeRef, CFGetTypeID(sizeVal) == AXValueGetTypeID()
+        else {
+            return nil
+        }
+
+        var point = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &point),
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &size)
+        else {
+            return nil
+        }
+        return Rect(x: point.x, y: point.y, width: size.width, height: size.height)
+    }
+
+    @discardableResult
+    static func setPosition(_ point: Point, of element: AXUIElement) -> Bool {
+        var cgPoint = CGPoint(x: point.x, y: point.y)
+        guard let axVal = AXValueCreate(.cgPoint, &cgPoint) else { return false }
+        return AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axVal) == .success
+    }
+
+    @discardableResult
+    static func setSize(_ size: Size, of element: AXUIElement) -> Bool {
+        var cgSize = CGSize(width: size.width, height: size.height)
+        guard let axVal = AXValueCreate(.cgSize, &cgSize) else { return false }
+        return AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, axVal) == .success
+    }
+
+    /// Applies target Quartz frame to an AX window element atomically:
+    /// - Temporarily disables `AXEnhancedUserInterface` during the write so Chromium/Electron/AppKit
+    ///   windows do not animate or lag behind rapid keyboard resizes.
+    /// - Uses position-before-size when expanding (prevents right-edge clamping on full-width toggle)
+    ///   and size-before-position when shrinking.
+    static func applyFrame(_ target: Rect, to element: AXUIElement, pid: pid_t) -> Rect? {
+        let current = readFrame(of: element)
+        if let current, current.isApproximatelyEqual(to: target, tolerance: 1.0) {
+            return current
+        }
+
+        let appElement = AXUIElementCreateApplication(pid)
+        let enhancedAttr = "AXEnhancedUserInterface" as CFString
+        let wasEnhanced = copyBoolAttribute("AXEnhancedUserInterface", from: appElement)
+        if wasEnhanced {
+            _ = AXUIElementSetAttributeValue(appElement, enhancedAttr, kCFBooleanFalse)
+        }
+        defer {
+            if wasEnhanced {
+                _ = AXUIElementSetAttributeValue(appElement, enhancedAttr, kCFBooleanTrue)
+            }
+        }
+
+        let isExpanding = current.map {
+            target.width > $0.width + 1.0 || target.height > $0.height + 1.0
+        } ?? true
+
+        if isExpanding {
+            _ = setPosition(target.origin, of: element)
+            _ = setSize(target.size, of: element)
+            // Re-apply position once if WindowServer nudged origin while expanding.
+            if let after = readFrame(of: element),
+               abs(after.x - target.x) > 1.5 || abs(after.y - target.y) > 1.5
+            {
+                _ = setPosition(target.origin, of: element)
+            }
+        } else {
+            _ = setSize(target.size, of: element)
+            _ = setPosition(target.origin, of: element)
+            // Re-apply size once if moving off an edge unblocked a size clamp.
+            if let after = readFrame(of: element),
+               abs(after.width - target.width) > 2.0 || abs(after.height - target.height) > 2.0
+            {
+                _ = setSize(target.size, of: element)
+                _ = setPosition(target.origin, of: element)
+            }
+        }
+
+        return readFrame(of: element)
+    }
+
+    static func focusedWindowID(for pid: pid_t) -> WindowID? {
+        let appElement = AXUIElementCreateApplication(pid)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
+              let ref = focusedRef,
+              CFGetTypeID(ref) == AXUIElementGetTypeID()
+        else {
+            return nil
+        }
+        return windowID(for: ref as! AXUIElement)
+    }
+
+    static func enumerateWindows(
+        pid: pid_t,
+        bundleID: String,
+        appName: String
+    ) -> [LiveWindowRecord] {
+        let appElement = AXUIElementCreateApplication(pid)
+        var windowsRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
+        guard err == .success, let axWindows = windowsRef as? [AXUIElement] else {
+            return []
+        }
+
+        var records: [LiveWindowRecord] = []
+        records.reserveCapacity(axWindows.count)
+
+        for axWin in axWindows {
+            guard let wid = windowID(for: axWin),
+                  let frame = readFrame(of: axWin)
+            else {
+                continue
+            }
+
+            let role = copyStringAttribute(kAXRoleAttribute, from: axWin) ?? ""
+            let subrole = copyStringAttribute(kAXSubroleAttribute, from: axWin) ?? ""
+            let title = copyStringAttribute(kAXTitleAttribute, from: axWin) ?? ""
+            let isMinimized = copyBoolAttribute(kAXMinimizedAttribute, from: axWin)
+            let isFullscreen = copyBoolAttribute("AXFullScreen", from: axWin)
+
+            let meta = WindowMetadata(
+                windowID: wid,
+                pid: pid,
+                bundleID: bundleID,
+                appName: appName,
+                title: title,
+                axRole: role,
+                axSubrole: subrole,
+                frame: frame,
+                isMinimized: isMinimized,
+                isFullscreen: isFullscreen
+            )
+            records.append(LiveWindowRecord(metadata: meta, element: AXElementBox(axWin)))
+        }
+
+        return records
+    }
+
+    @MainActor
+    static func focusWindow(element: AXElementBox, pid: pid_t, warpMouseTo center: Point?) {
+        _ = AXUIElementSetAttributeValue(element.element, kAXMainAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementPerformAction(element.element, kAXRaiseAction as CFString)
+
+        if let app = NSRunningApplication(processIdentifier: pid) {
+            app.activate()
+        }
+
+        if let center {
+            let cgPoint = CGPoint(x: center.x, y: center.y)
+            CGWarpMouseCursorPosition(cgPoint)
+            CGAssociateMouseAndMouseCursorPosition(1)
+        }
+    }
+
+    /// Reads primary display geometry in Quartz coordinates (respecting macOS menu bar & Dock).
+    @MainActor
+    static func primaryDisplaySnapshot(layout: LayoutConfig) -> DisplaySnapshot? {
+        guard let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main else {
+            return nil
+        }
+
+        let primaryHeight = primary.frame.height
+        let fullFrame = Rect(
+            x: primary.frame.origin.x,
+            y: 0,
+            width: primary.frame.width,
+            height: primary.frame.height
+        )
+        let appKitVisible = Rect(
+            x: primary.visibleFrame.origin.x,
+            y: primary.visibleFrame.origin.y,
+            width: primary.visibleFrame.width,
+            height: primary.visibleFrame.height
+        )
+        let usableQuartz = ScreenCoordinates.appKitToQuartz(
+            appKitFrame: appKitVisible,
+            primaryScreenHeight: primaryHeight
+        )
+
+        return DisplaySnapshot(
+            name: primary.localizedName,
+            frame: fullFrame,
+            usableFrame: usableQuartz,
+            gap: layout.gap,
+            outerTop: layout.outerTop,
+            outerBottom: layout.outerBottom,
+            outerLeft: layout.outerLeft,
+            outerRight: layout.outerRight
+        )
+    }
+}
