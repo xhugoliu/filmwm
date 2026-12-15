@@ -1,0 +1,57 @@
+# PaperStrip configuration (~/.config/paperstrip/config.toml)
+# Save this file to trigger automatic hot-reload.
+
+[layout]
+# Horizontal gap in points between adjacent columns.
+gap = 16
+
+# Outer margins in points around the usable screen area (below macOS menu bar).
+outer_top = 0
+outer_bottom = 0
+outer_left = 0
+outer_right = 0
+
+# Wrap around when moving focus or columns past the first/last window.
+infinite_loop = true
+
+# How new windows choose their initial width:
+#   "app"    -> preserve the window's initial width (clamped to usable screen width)
+#   "preset" -> use the first entry in width_presets
+default_width = "app"
+
+# Width ratios cycled by `cycle_width` (golden ratio presets by default).
+width_presets = [0.38195, 0.5, 0.61804]
+
+# Pixels kept inside the screen edge when parking offscreen windows.
+# macOS WindowServer prevents windows from moving 100% offscreen; 1px avoids bounce-back.
+parking_visible_px = 1
+
+[focus]
+# Warp mouse cursor to the center of the newly focused window when switching via keyboard.
+move_mouse_to_focused = false
+
+[animation]
+# Reserved for future animated transitions. MVP uses instant switching for lowest latency.
+enabled = false
+duration_ms = 140
+
+[hotkeys]
+# Only hotkeys defined here are registered globally; all other keys are untouched.
+focus_left = "Control+Option+B"
+focus_right = "Control+Option+N"
+move_left = "Control+Option+V"
+move_right = "Control+Option+M"
+cycle_width = "Control+Option+R"
+toggle_full_width = "Control+Option+F"
+
+[rules]
+# Windows matching bundle IDs here stay floating and are ignored by the horizontal strip.
+float_bundle_ids = [
+    # "com.apple.calculator",
+]
+
+# Optional fine-grained rules evaluated top-to-bottom (first match wins).
+# [[rule]]
+# bundle_id = "com.example.App"
+# title_regex = "Settings|Preferences"
+# layout = "float"   # "float" or "tile"
