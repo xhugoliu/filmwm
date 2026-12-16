@@ -1,5 +1,5 @@
 import Testing
-@testable import PaperStripCore
+@testable import FilmWMCore
 
 @Suite("Config, Hotkeys, and Window Rules")
 struct ConfigAndRulesTests {
@@ -28,7 +28,7 @@ struct ConfigAndRulesTests {
         focus_left = "none"
         focus_right = "Control+Option+N"
         """
-        let cfg = try PaperStripConfig.parse(toml: toml)
+        let cfg = try FilmWMConfig.parse(toml: toml)
         #expect(cfg.hotkeys[.focusLeft] == nil)
         #expect(cfg.hotkeys[.focusRight]?.canonicalString == "Control+Option+N")
         #expect(cfg.hotkeys[.cycleWidth]?.canonicalString == "Control+Option+R")

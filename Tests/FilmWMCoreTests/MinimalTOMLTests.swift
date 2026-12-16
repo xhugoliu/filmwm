@@ -1,11 +1,11 @@
 import Testing
-@testable import PaperStripCore
+@testable import FilmWMCore
 
 @Suite("Minimal TOML Parser")
 struct MinimalTOMLTests {
     @Test("Parses full default template with exact defaults")
     func parseFullDefaultTemplate() throws {
-        let config = try PaperStripConfig.parse(toml: PaperStripConfig.defaultTOMLTemplate())
+        let config = try FilmWMConfig.parse(toml: FilmWMConfig.defaultTOMLTemplate())
         #expect(config.layout.gap == 16)
         #expect(config.layout.outerTop == 0)
         #expect(config.layout.outerBottom == 0)
@@ -57,7 +57,7 @@ struct MinimalTOMLTests {
         layout = "tile"
         """
 
-        let config = try PaperStripConfig.parse(toml: toml)
+        let config = try FilmWMConfig.parse(toml: toml)
         #expect(config.layout.gap == 12)
         #expect(config.layout.widthPresets == [0.38195, 0.5, 0.61804])
         #expect(config.rules.floatBundleIDs == ["com.apple.calculator", "com.example.App#1"])

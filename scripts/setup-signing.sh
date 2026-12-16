@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CERT_NAME="${1:-PaperStrip Local Dev}"
+CERT_NAME="${1:-FilmWM Local Dev}"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 
 if security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null | grep -Fq "\"$CERT_NAME\""; then
@@ -54,5 +54,5 @@ security import "$TMP_DIR/identity.p12" \
 echo "==> Identity ready:"
 security find-identity -p codesigning "$KEYCHAIN" | grep -F "\"$CERT_NAME\"" || true
 echo ""
-echo "Now run ./scripts/bundle.sh — PaperStrip.app will automatically sign with \"$CERT_NAME\""
+echo "Now run ./scripts/bundle.sh — FilmWM.app will automatically sign with \"$CERT_NAME\""
 echo "so macOS Accessibility permission persists across rebuilds."

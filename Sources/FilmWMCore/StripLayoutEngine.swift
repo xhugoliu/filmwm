@@ -347,7 +347,7 @@ public struct StripState: Codable, Equatable, Sendable {
     }
 }
 
-/// Pure geometric layout solver for PaperStrip.
+/// Pure geometric layout solver for FilmWM.
 public enum StripLayoutEngine {
     /// Computes concrete pixel width for a column.
     /// Proportions scale against `(innerWidth - gap)` so complementary ratios like

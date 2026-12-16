@@ -1,10 +1,10 @@
 import Darwin
 import Foundation
-import PaperStripCore
+import FilmWMCore
 
 private func usage() {
     print("""
-    Usage: paperstripctl <command> [args...] [--json]
+    Usage: filmwmctl <command> [args...] [--json]
 
     Commands:
       ping                 Check daemon IPC responsiveness
@@ -18,7 +18,7 @@ private func usage() {
       float <bundle-id>    Add a bundle ID to float_bundle_ids and persist to config.toml
       unfloat <bundle-id>  Remove a bundle ID from float_bundle_ids
       rescue               Move all parked/offscreen windows cleanly back inside the screen
-      quit                 Gracefully stop the running paperstrip daemon (auto-rescues windows)
+      quit                 Gracefully stop the running filmwm daemon (auto-rescues windows)
       config-path          Print active config.toml path
       version              Print CLI version
     """)
@@ -52,10 +52,10 @@ private func sendRequest(_ request: IPCRequest, socketPath: String) throws -> IP
     }
     guard connected == 0 else {
         throw NSError(
-            domain: "PaperStripCLI",
+            domain: "FilmWMCLI",
             code: Int(errno),
             userInfo: [
-                NSLocalizedDescriptionKey: "Cannot connect to PaperStrip daemon at \(socketPath). Is paperstrip running?",
+                NSLocalizedDescriptionKey: "Cannot connect to FilmWM daemon at \(socketPath). Is filmwm running?",
             ]
         )
     }
@@ -115,10 +115,10 @@ private func run() -> Int32 {
         usage()
         return 0
     case "version", "--version":
-        print("paperstripctl \(PaperStripPaths.appVersion)")
+        print("filmwmctl \(FilmWMPaths.appVersion)")
         return 0
     case "config-path":
-        print(PaperStripPaths.configFilePath())
+        print(FilmWMPaths.configFilePath())
         return 0
     default:
         break
@@ -126,7 +126,7 @@ private func run() -> Int32 {
 
     let argument = args.count > 1 ? args[1] : nil
     let request = IPCRequest(command: command, argument: argument)
-    let socketPath = PaperStripPaths.socketPath()
+    let socketPath = FilmWMPaths.socketPath()
 
     do {
         let response = try sendRequest(request, socketPath: socketPath)
@@ -143,7 +143,7 @@ private func run() -> Int32 {
         switch command {
         case "status":
             if let s = response.status {
-                print("PaperStrip \(s.version) | Accessibility: \(s.accessibilityTrusted ? "trusted" : "NOT GRANTED")")
+                print("FilmWM \(s.version) | Accessibility: \(s.accessibilityTrusted ? "trusted" : "NOT GRANTED")")
                 print("Config: \(s.configPath)")
                 if let d = s.display {
                     print(

@@ -3,34 +3,34 @@
 import PackageDescription
 
 let package = Package(
-    name: "PaperStrip",
+    name: "FilmWM",
     platforms: [
         .macOS(.v14),
     ],
     products: [
-        .library(name: "PaperStripCore", targets: ["PaperStripCore"]),
-        .executable(name: "paperstrip", targets: ["PaperStrip"]),
-        .executable(name: "paperstripctl", targets: ["PaperStripCLI"]),
+        .library(name: "FilmWMCore", targets: ["FilmWMCore"]),
+        .executable(name: "filmwm", targets: ["FilmWM"]),
+        .executable(name: "filmwmctl", targets: ["FilmWMCLI"]),
     ],
     targets: [
         .target(
-            name: "PaperStripCore",
-            path: "Sources/PaperStripCore"
+            name: "FilmWMCore",
+            path: "Sources/FilmWMCore"
         ),
         .executableTarget(
-            name: "PaperStrip",
-            dependencies: ["PaperStripCore"],
-            path: "Sources/PaperStrip"
+            name: "FilmWM",
+            dependencies: ["FilmWMCore"],
+            path: "Sources/FilmWM"
         ),
         .executableTarget(
-            name: "PaperStripCLI",
-            dependencies: ["PaperStripCore"],
-            path: "Sources/PaperStripCLI"
+            name: "FilmWMCLI",
+            dependencies: ["FilmWMCore"],
+            path: "Sources/FilmWMCLI"
         ),
         .testTarget(
-            name: "PaperStripCoreTests",
-            dependencies: ["PaperStripCore"],
-            path: "Tests/PaperStripCoreTests"
+            name: "FilmWMCoreTests",
+            dependencies: ["FilmWMCore"],
+            path: "Tests/FilmWMCoreTests"
         ),
     ]
 )

@@ -1,11 +1,11 @@
 import AppKit
 import ApplicationServices
 import Foundation
-import PaperStripCore
+import FilmWMCore
 
 @MainActor
 final class WindowController {
-    private var config: PaperStripConfig
+    private var config: FilmWMConfig
     private let configWatcher: ConfigWatcher
     private let stateStore: StateStore
     private let writer = AXWindowWriter()
@@ -36,12 +36,12 @@ final class WindowController {
     private var currentGenerationUsableFrame: Rect?
     private var pendingFocusTargetID: WindowID?
 
-    private let syncQueue = DispatchQueue(label: "io.github.paperstrip.sync", qos: .userInitiated)
+    private let syncQueue = DispatchQueue(label: "io.github.filmwm.sync", qos: .userInitiated)
     private var isSyncInFlight: Bool = false
     private var pendingSyncReason: String?
 
-    init(configPath: String, statePath: String = PaperStripPaths.stateFilePath()) {
-        self.config = PaperStripConfig()
+    init(configPath: String, statePath: String = FilmWMPaths.stateFilePath()) {
+        self.config = FilmWMConfig()
         self.stateStore = StateStore(statePath: statePath)
         var holder: WindowController?
         self.configWatcher = ConfigWatcher(configPath: configPath) { newConfig in
@@ -741,7 +741,7 @@ final class WindowController {
         )
     }
 
-    private func applyConfig(_ newConfig: PaperStripConfig) {
+    private func applyConfig(_ newConfig: FilmWMConfig) {
         config = newConfig
         springAnimator.updateDurationMs(newConfig.animation.durationMs)
         if !newConfig.animation.enabled {
@@ -911,7 +911,7 @@ final class WindowController {
     // MARK: - IPC
 
     private func startIPCServer() {
-        let socketPath = PaperStripPaths.socketPath()
+        let socketPath = FilmWMPaths.socketPath()
         let server = IPCServer(socketPath: socketPath) { [weak self] request in
             await MainActor.run {
                 guard let self else {
@@ -934,7 +934,7 @@ final class WindowController {
             return IPCResponse(ok: true, message: "pong")
 
         case "version":
-            return IPCResponse(ok: true, message: PaperStripPaths.appVersion)
+            return IPCResponse(ok: true, message: FilmWMPaths.appVersion)
 
         case "status":
             return IPCResponse(ok: true, status: buildStatusPayload())
@@ -1022,7 +1022,7 @@ final class WindowController {
             hotkeyMap[action.rawValue] = spec.canonicalString
         }
         return StatusPayload(
-            version: PaperStripPaths.appVersion,
+            version: FilmWMPaths.appVersion,
             configPath: configWatcher.configPath,
             accessibilityTrusted: AXBridge.isAccessibilityTrusted(prompt: false),
             display: AXBridge.primaryDisplaySnapshot(layout: config.layout),

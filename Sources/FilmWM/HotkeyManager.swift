@@ -1,13 +1,13 @@
 import Carbon
 import Foundation
-import PaperStripCore
+import FilmWMCore
 
 /// Lightweight global hotkey manager using Carbon `RegisterEventHotKey`.
 /// Registers only explicitly configured bindings; requires zero Input Monitoring permission
 /// and never intercepts unrelated keyboard input.
 @MainActor
 final class HotkeyManager {
-    private static let signature: OSType = 0x5053_5452 // 'PSTR'
+    private static let signature: OSType = 0x464C_4D57 // 'FLMW'
 
     private var eventHandlerRef: EventHandlerRef?
     private var registeredRefs: [EventHotKeyRef] = []

@@ -2,20 +2,26 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="PaperStrip"
-BUNDLE_ID="io.github.paperstrip.app"
+APP_NAME="FilmWM"
+BUNDLE_ID="io.github.filmwm.app"
 VERSION="0.1.0"
 OUT_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$OUT_DIR/$APP_NAME.app"
+ICON_FILE="$ROOT_DIR/Assets/AppIcon.icns"
 
 cd "$ROOT_DIR"
+
+if [[ ! -f "$ICON_FILE" ]]; then
+  echo "==> Generating macOS AppIcon.icns..."
+  "$ROOT_DIR/scripts/generate-icon.swift" "$ROOT_DIR"
+fi
 
 echo "==> Building release binaries (swift build -c release)..."
 swift build -c release
 
 BIN_DIR="$(swift build -c release --show-bin-path)"
-DAEMON_BIN="$BIN_DIR/paperstrip"
-CLI_BIN="$BIN_DIR/paperstripctl"
+DAEMON_BIN="$BIN_DIR/filmwm"
+CLI_BIN="$BIN_DIR/filmwmctl"
 
 if [[ ! -x "$DAEMON_BIN" || ! -x "$CLI_BIN" ]]; then
   echo "Error: expected binaries not found in $BIN_DIR" >&2
@@ -26,8 +32,9 @@ echo "==> Assembling $APP_BUNDLE..."
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
-cp "$DAEMON_BIN" "$APP_BUNDLE/Contents/MacOS/PaperStrip"
-cp "$CLI_BIN" "$APP_BUNDLE/Contents/MacOS/paperstripctl"
+cp "$DAEMON_BIN" "$APP_BUNDLE/Contents/MacOS/FilmWM"
+cp "$CLI_BIN" "$APP_BUNDLE/Contents/MacOS/filmwmctl"
+cp "$ICON_FILE" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 cp "$ROOT_DIR/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE"
 cp "$ROOT_DIR/config.example.toml" "$APP_BUNDLE/Contents/Resources/config.example.toml"
 
@@ -39,7 +46,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleExecutable</key>
-    <string>PaperStrip</string>
+    <string>FilmWM</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -64,7 +73,7 @@ EOF
 
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]]; then
-  DEFAULT_DEV_CERT="PaperStrip Local Dev"
+  DEFAULT_DEV_CERT="FilmWM Local Dev"
   if security find-identity -p codesigning "$HOME/Library/Keychains/login.keychain-db" 2>/dev/null | grep -Fq "\"$DEFAULT_DEV_CERT\""; then
     SIGN_IDENTITY="$DEFAULT_DEV_CERT"
   else
@@ -81,8 +90,8 @@ else
 fi
 
 echo "==> Bundle ready:"
-du -sh "$APP_BUNDLE" "$APP_BUNDLE/Contents/MacOS/PaperStrip" "$APP_BUNDLE/Contents/MacOS/paperstripctl"
+du -sh "$APP_BUNDLE" "$APP_BUNDLE/Contents/MacOS/FilmWM" "$APP_BUNDLE/Contents/MacOS/filmwmctl"
 echo ""
 echo "To install locally:"
-echo "  cp -R \"$APP_BUNDLE\" /Applications/PaperStrip.app"
-echo "  ln -sf /Applications/PaperStrip.app/Contents/MacOS/paperstripctl /opt/homebrew/bin/paperstripctl"
+echo "  cp -R \"$APP_BUNDLE\" /Applications/FilmWM.app"
+echo "  ln -sf /Applications/FilmWM.app/Contents/MacOS/filmwmctl /opt/homebrew/bin/filmwmctl"

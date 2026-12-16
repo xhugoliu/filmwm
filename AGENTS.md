@@ -1,6 +1,6 @@
-# PaperStrip — Agent Guide
+# FilmWM — Agent Guide
 
-Minimal, zero-dependency, keyboard-first horizontal scrolling window manager for macOS (Swift 6, MIT).
+Minimal, zero-dependency, keyboard-first horizontal filmstrip scrolling window manager for macOS (Swift 6, MIT).
 
 ## Quick Navigation (`docs/`)
 Read only the file relevant to your task:
@@ -10,7 +10,7 @@ Read only the file relevant to your task:
 - [docs/development.md](docs/development.md) — Build, test (CLT-only), local dev signing, live WindowServer 16ms frame tracing
 
 ## Non-Negotiable Design Invariants
-1. **Zero external dependencies**: Pure Swift 6 + macOS system frameworks (`AppKit`, `ApplicationServices`, `Carbon`, `CoreGraphics`, `QuartzCore`, `Foundation`). Keep `PaperStripCore` platform-independent and 100% unit-testable.
+1. **Zero external dependencies**: Pure Swift 6 + macOS system frameworks (`AppKit`, `ApplicationServices`, `Carbon`, `CoreGraphics`, `QuartzCore`, `Foundation`). Keep `FilmWMCore` platform-independent and 100% unit-testable.
 2. **Clean-room MIT**: Never copy GPL/copyleft window manager source code.
 3. **Zero UI chrome**: `LSUIElement = true` / `.accessory` only — no Dock icon, no menu bar icon, no custom top bar, no borders.
 4. **Always center focused column**: Never switch to whole-strip centering when 1–2 windows fit on screen.
@@ -26,12 +26,12 @@ Read only the file relevant to your task:
 # First-time local dev signing cert (preserves macOS Accessibility trust across rebuilds)
 ./scripts/setup-signing.sh
 
-# Build release binaries and sign build/PaperStrip.app
+# Build release binaries and sign build/FilmWM.app
 ./scripts/bundle.sh
 ```
 
 ## Verification Checklist Before Committing
 - Run `./scripts/test.sh` (all Swift Testing suites must pass with 0 warnings).
-- Run `./scripts/bundle.sh` and verify `build/PaperStrip.app` signs cleanly.
+- Run `./scripts/bundle.sh` and verify `build/FilmWM.app` signs cleanly.
 - If modifying animation or AX write logic, verify with a live 16ms `CGWindowListCopyWindowInfo` trace (see [docs/development.md](docs/development.md)).
 - Keep machine-specific paths, monitor names, and personal data out of tracked files.

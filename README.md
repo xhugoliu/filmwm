@@ -1,6 +1,10 @@
-# PaperStrip
+<p align="center">
+  <img src="./Assets/AppIcon.png" alt="FilmWM Icon" width="112" height="112" />
+</p>
 
-A clean-room, zero-dependency, keyboard-first horizontal scrolling window manager for macOS — inspired by GNOME PaperWM and Niri, built in pure Swift.
+# FilmWM
+
+A clean-room, zero-dependency, keyboard-first horizontal filmstrip scrolling window manager for macOS — inspired by GNOME PaperWM and Niri, built in pure Swift.
 
 - **License**: [MIT](./LICENSE)
 - **Zero external dependencies**: Pure Swift 6 + macOS system frameworks (`AppKit`, `ApplicationServices`, `Carbon`, `CoreGraphics`)
@@ -15,12 +19,12 @@ A clean-room, zero-dependency, keyboard-first horizontal scrolling window manage
   - Preserves each app's initial window width (`default_width = "app"`) and learns settled min/max width bounds for fixed-width macOS windows (e.g., System Settings, Music) so adjacent gaps stay symmetrical.
   - Cycles through golden-ratio width presets (`0.38195`, `0.5`, `0.61804`) and full-width toggle (restoring previous width).
   - Offscreen windows park cleanly with a `1px` sliver inside screen borders and are automatically rescued back on screen upon daemon quit.
-  - Persists strip ordering, column widths, learned constraints, and focus across PaperStrip restarts (and remembers departed slots so restarted or unhidden apps return to their original strip positions).
+  - Persists strip ordering, column widths, learned constraints, and focus across FilmWM restarts (and remembers departed slots so restarted or unhidden apps return to their original strip positions).
 - **VSync-locked rigid-strip transitions**: Smooth finite-duration `easeOutCubic` transitions (`180ms` default) driven by AppKit `CADisplayLink` with zero idle CPU, keeping all visible windows pixel-locked at exact `gap` spacing on every frame (can be toggled off via `animation.enabled = false`).
 - **Minimal global hotkeys**: Uses `Carbon RegisterEventHotKey` for only the 6 keys you configure (no `CGEventTap`, no Input Monitoring permission needed, zero interception of other shortcuts).
-- **Hot-reloading TOML config**: Edit `~/.config/paperstrip/config.toml` and save to apply immediately (built-in lightweight TOML parser, no external libraries).
+- **Hot-reloading TOML config**: Edit `~/.config/filmwm/config.toml` and save to apply immediately (built-in lightweight TOML parser, no external libraries).
 - **Per-App isolated async Accessibility writes & off-main-thread sync**: Parallel window enumeration keeps `@MainActor` free of AX stalls, and coalesced per-PID queues prevent slow apps from blocking other windows.
-- **Tiny CLI (`paperstripctl`)**: Inspect state, focused window bundle ID, manage floating exceptions, rescue offscreen windows, reload config, or trigger actions over a local Unix domain socket.
+- **Tiny CLI (`filmwmctl`)**: Inspect state, focused window bundle ID, manage floating exceptions, rescue offscreen windows, reload config, or trigger actions over a local Unix domain socket.
 
 ## Default Hotkeys
 
@@ -43,42 +47,42 @@ A clean-room, zero-dependency, keyboard-first horizontal scrolling window manage
 # so macOS Accessibility permission persists across rebuilds
 ./scripts/setup-signing.sh
 
-# Build release binaries and assemble build/PaperStrip.app
+# Build release binaries and assemble build/FilmWM.app
 ./scripts/bundle.sh
 ```
 
 ### Local Install
 
-> **Note**: Do not run two tiling window managers at the same time (quit any existing window manager before launching PaperStrip).
+> **Note**: Do not run two tiling window managers at the same time (quit any existing window manager before launching FilmWM).
 
 ```bash
-cp -R build/PaperStrip.app /Applications/PaperStrip.app
-ln -sf /Applications/PaperStrip.app/Contents/MacOS/paperstripctl /opt/homebrew/bin/paperstripctl
+cp -R build/FilmWM.app /Applications/FilmWM.app
+ln -sf /Applications/FilmWM.app/Contents/MacOS/filmwmctl /opt/homebrew/bin/filmwmctl
 
 # Optional: copy starter config (otherwise generated automatically on first run)
-mkdir -p ~/.config/paperstrip
-cp config.example.toml ~/.config/paperstrip/config.toml
+mkdir -p ~/.config/filmwm
+cp config.example.toml ~/.config/filmwm/config.toml
 
-# Launch PaperStrip and grant Accessibility permission when prompted
-open /Applications/PaperStrip.app
+# Launch FilmWM and grant Accessibility permission when prompted
+open /Applications/FilmWM.app
 ```
 
-Grant Accessibility permission in **System Settings → Privacy & Security → Accessibility** for `PaperStrip.app`.
+Grant Accessibility permission in **System Settings → Privacy & Security → Accessibility** for `FilmWM.app`.
 
-## CLI Usage (`paperstripctl`)
+## CLI Usage (`filmwmctl`)
 
 ```bash
-paperstripctl ping
-paperstripctl status
-paperstripctl status --json
-paperstripctl focused
-paperstripctl rules
-paperstripctl float com.apple.calculator
-paperstripctl unfloat com.apple.calculator
-paperstripctl reload
-paperstripctl action focus_right
-paperstripctl rescue
-paperstripctl quit
+filmwmctl ping
+filmwmctl status
+filmwmctl status --json
+filmwmctl focused
+filmwmctl rules
+filmwmctl float com.apple.calculator
+filmwmctl unfloat com.apple.calculator
+filmwmctl reload
+filmwmctl action focus_right
+filmwmctl rescue
+filmwmctl quit
 ```
 
 ## Architecture & Docs
@@ -89,6 +93,7 @@ paperstripctl quit
 - [docs/development.md](./docs/development.md) — Local build, testing without Xcode, dev code signing, and 16ms WindowServer frame tracing
 
 Source layout:
-- `Sources/PaperStripCore/` — Platform-independent pure Swift core (`MinimalTOMLParser`, `PaperStripConfig`, `HotkeySpec`, `RuleEngine`, `StripState`, `StripLayoutEngine`, `StripSessionMemory`, `StripAnimationEngine`, `IPCProtocol`), covered by unit tests in `Tests/PaperStripCoreTests/`.
-- `Sources/PaperStrip/` — Headless macOS daemon (`AXBridge`, `AXWindowWriter`, `DisplayLinkAnimator`, `HotkeyManager`, `ConfigWatcher`, `StateStore`, `IPCServer`, `WindowController`).
-- `Sources/PaperStripCLI/` — Lightweight Unix socket client (`paperstripctl`).
+- `Sources/FilmWMCore/` — Platform-independent pure Swift core (`MinimalTOMLParser`, `FilmWMConfig`, `HotkeySpec`, `RuleEngine`, `StripState`, `StripLayoutEngine`, `StripSessionMemory`, `StripAnimationEngine`, `IPCProtocol`), covered by unit tests in `Tests/FilmWMCoreTests/`.
+- `Sources/FilmWM/` — Headless macOS daemon (`AXBridge`, `AXWindowWriter`, `DisplayLinkAnimator`, `HotkeyManager`, `ConfigWatcher`, `StateStore`, `IPCServer`, `WindowController`).
+- `Sources/FilmWMCLI/` — Lightweight Unix socket client (`filmwmctl`).
+- `Assets/` & `scripts/generate-icon.swift` — Pure CoreGraphics macOS `AppIcon.icns` generator and icon assets.

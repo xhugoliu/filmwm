@@ -114,7 +114,7 @@ public struct PersistedStripSnapshot: Codable, Equatable, Sendable {
 /// Pure, deterministic restoration & departed-slot memory for `StripState`.
 ///
 /// Restores exact column order, width specifications, learned min/max bounds, and focus across:
-/// - PaperStrip daemon restarts (graceful quit with offscreen rescue, crash, or rebuild)
+/// - FilmWM daemon restarts (graceful quit with offscreen rescue, crash, or rebuild)
 /// - Managed third-party app restarts (single or multi-window quit & reopen)
 /// - Temporary departures (Cmd+H hide/unhide, minimize/deminiaturize, fullscreen enter/exit)
 /// - Staggered app launches after a reboot
@@ -168,7 +168,7 @@ public struct StripSessionMemory: Equatable, Sendable {
     /// Reconstructs `StripState` on daemon startup from a previously persisted snapshot.
     ///
     /// Matching priority:
-    /// 1. Exact `WindowID` (`CGWindowID` stays stable across PaperStrip restarts)
+    /// 1. Exact `WindowID` (`CGWindowID` stays stable across FilmWM restarts)
     /// 2. Exact `(bundleID, title)` (handles reopened windows with new `WindowID`s)
     /// 3. `bundleID` fallback (handles restarted apps whose title changed)
     ///

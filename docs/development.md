@@ -14,11 +14,11 @@
 # 2. One-time local self-signed dev certificate (keeps TCC Accessibility trust across rebuilds)
 ./scripts/setup-signing.sh
 
-# 3. Build release binaries and assemble signed build/PaperStrip.app
+# 3. Build release binaries and assemble signed build/FilmWM.app
 ./scripts/bundle.sh
 
 # Verify stable Designated Requirement (should reference certificate leaf, not ad-hoc cdhash)
-codesign -dv -r - build/PaperStrip.app
+codesign -dv -r - build/FilmWM.app
 ```
 
 ## Safe Local Restart Loop
@@ -26,13 +26,13 @@ codesign -dv -r - build/PaperStrip.app
 Never run two tiling window managers simultaneously.
 
 ```bash
-CTL="./build/PaperStrip.app/Contents/MacOS/paperstripctl"
+CTL="./build/FilmWM.app/Contents/MacOS/filmwmctl"
 
 # Graceful quit (automatically rescues parked windows back on screen)
 "$CTL" quit || true
 
 # Launch updated bundle
-open ./build/PaperStrip.app
+open ./build/FilmWM.app
 
 # Verify IPC, Accessibility trust, display geometry, and window alignment
 "$CTL" status
@@ -60,7 +60,7 @@ func snap() -> [(String, Int, Int)] {
     }.sorted { $0.1 < $1.1 }
 }
 
-let ctl = "./build/PaperStrip.app/Contents/MacOS/paperstripctl"
+let ctl = "./build/FilmWM.app/Contents/MacOS/filmwmctl"
 let t0 = CFAbsoluteTimeGetCurrent()
 let p = Process(); p.executableURL = URL(fileURLWithPath: ctl); p.arguments = ["action", "focus_right"]
 try p.run()
@@ -77,4 +77,4 @@ p.waitUntilExit()
 - Motion starts by the first VSync tick (`t ≈ 20–45ms`), never after a `150ms` dead pause.
 - Adjacent visible windows maintain `next.x - prev.maxX == gap` (e.g. `16px`) across every sampled frame.
 - Animation settles cleanly near `duration_ms` (`~180–210ms`) with no trailing drift.
-- Idle CPU returns to `0.0%` once settled (`ps -axo pid,%cpu,rss,comm | grep PaperStrip`).
+- Idle CPU returns to `0.0%` once settled (`ps -axo pid,%cpu,rss,comm | grep FilmWM`).

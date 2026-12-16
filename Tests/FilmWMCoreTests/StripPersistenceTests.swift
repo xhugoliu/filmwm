@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import PaperStripCore
+@testable import FilmWMCore
 
 @Suite("Strip Persistence & Session Memory")
 struct StripPersistenceTests {
@@ -83,7 +83,7 @@ struct StripPersistenceTests {
             1: ("com.apple.finder", "Home"),
             2: ("com.apple.Terminal", "Terminal"),
             3: ("com.google.Chrome", "Work"),
-            4: ("com.microsoft.VSCode", "PaperStrip"),
+            4: ("com.microsoft.VSCode", "FilmWM"),
             5: ("com.tinyspeck.slackmacgap", "Slack"),
         ]
 
@@ -113,7 +113,7 @@ struct StripPersistenceTests {
         ]
 
         // Staggered launches arrive out of order: VSCode -> Chrome -> Finder.
-        let vscode = WindowIdentity(windowID: 40, bundleID: "com.microsoft.VSCode", title: "PaperStrip", initialWidth: 1200, frameX: 300)
+        let vscode = WindowIdentity(windowID: 40, bundleID: "com.microsoft.VSCode", title: "FilmWM", initialWidth: 1200, frameX: 300)
         memory.reconcileNewWindows([vscode], into: &state, existingMetadataByID: liveMeta, defaultWidthMode: .app, presets: presets, activeFrontWindowID: nil, wasEmpty: false, now: startupNow + 2)
         liveMeta[40] = (vscode.bundleID, vscode.title)
         #expect(state.columns.map(\.id) == [20, 40, 50])
@@ -386,19 +386,19 @@ struct StripPersistenceTests {
         #expect(fallback.columns.map(\.id) == [10, 20])
     }
 
-    @Test("Resolves stateFilePath with PAPERSTRIP_STATE, XDG_STATE_HOME, and macOS Application Support defaults")
+    @Test("Resolves stateFilePath with FILMWM_STATE, XDG_STATE_HOME, and macOS Application Support defaults")
     func stateFilePathResolution() {
         #expect(
-            PaperStripPaths.stateFilePath(environment: [:], homeDirectory: "/Users/alice")
-                == "/Users/alice/Library/Application Support/paperstrip/state.json"
+            FilmWMPaths.stateFilePath(environment: [:], homeDirectory: "/Users/alice")
+                == "/Users/alice/Library/Application Support/filmwm/state.json"
         )
         #expect(
-            PaperStripPaths.stateFilePath(environment: ["XDG_STATE_HOME": "/tmp/xdg"], homeDirectory: "/Users/alice")
-                == "/tmp/xdg/paperstrip/state.json"
+            FilmWMPaths.stateFilePath(environment: ["XDG_STATE_HOME": "/tmp/xdg"], homeDirectory: "/Users/alice")
+                == "/tmp/xdg/filmwm/state.json"
         )
         #expect(
-            PaperStripPaths.stateFilePath(
-                environment: ["PAPERSTRIP_STATE": "/custom/state.json", "XDG_STATE_HOME": "/tmp/xdg"],
+            FilmWMPaths.stateFilePath(
+                environment: ["FILMWM_STATE": "/custom/state.json", "XDG_STATE_HOME": "/tmp/xdg"],
                 homeDirectory: "/Users/alice"
             ) == "/custom/state.json"
         )

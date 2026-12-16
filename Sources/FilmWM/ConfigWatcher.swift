@@ -1,5 +1,5 @@
 import Foundation
-import PaperStripCore
+import FilmWMCore
 
 /// Loads `config.toml`, creates a default file if missing, and hot-reloads on atomic editor saves
 /// by watching the parent directory and comparing content changes.
@@ -11,9 +11,9 @@ final class ConfigWatcher {
     private var source: DispatchSourceFileSystemObject?
     private var debounceWorkItem: DispatchWorkItem?
     private var lastLoadedContent: String?
-    private let onReload: @MainActor (PaperStripConfig) -> Void
+    private let onReload: @MainActor (FilmWMConfig) -> Void
 
-    init(configPath: String, onReload: @escaping @MainActor (PaperStripConfig) -> Void) {
+    init(configPath: String, onReload: @escaping @MainActor (FilmWMConfig) -> Void) {
         self.configPath = configPath
         self.directoryPath = (configPath as NSString).deletingLastPathComponent
         self.onReload = onReload
@@ -26,22 +26,22 @@ final class ConfigWatcher {
         }
     }
 
-    func loadInitialOrDefault() -> PaperStripConfig {
+    func loadInitialOrDefault() -> FilmWMConfig {
         ensureConfigFileExists()
         do {
             let text = try String(contentsOfFile: configPath, encoding: .utf8)
-            let config = try PaperStripConfig.parse(toml: text)
+            let config = try FilmWMConfig.parse(toml: text)
             lastLoadedContent = text
             return config
         } catch {
             Log.error("Failed to parse \(configPath): \(error.localizedDescription). Using defaults.")
-            return PaperStripConfig()
+            return FilmWMConfig()
         }
     }
 
-    func reloadNow() throws -> PaperStripConfig {
+    func reloadNow() throws -> FilmWMConfig {
         let text = try String(contentsOfFile: configPath, encoding: .utf8)
-        let config = try PaperStripConfig.parse(toml: text)
+        let config = try FilmWMConfig.parse(toml: text)
         lastLoadedContent = text
         onReload(config)
         return config
@@ -84,10 +84,10 @@ final class ConfigWatcher {
     }
 
     /// Updates `float_bundle_ids` in `config.toml` atomically while preserving other settings.
-    func updateFloatBundleIDs(_ transform: ([String]) -> [String]) throws -> PaperStripConfig {
+    func updateFloatBundleIDs(_ transform: ([String]) -> [String]) throws -> FilmWMConfig {
         ensureConfigFileExists()
         let currentText = try String(contentsOfFile: configPath, encoding: .utf8)
-        let currentConfig = try PaperStripConfig.parse(toml: currentText)
+        let currentConfig = try FilmWMConfig.parse(toml: currentText)
         let updatedList = transform(currentConfig.rules.floatBundleIDs)
 
         let serializedList = updatedList.isEmpty
@@ -96,7 +96,7 @@ final class ConfigWatcher {
 
         let newText = replaceFloatBundleIDs(in: currentText, replacementList: serializedList)
         // Validate before writing to disk.
-        let validated = try PaperStripConfig.parse(toml: newText)
+        let validated = try FilmWMConfig.parse(toml: newText)
         try newText.write(toFile: configPath, atomically: true, encoding: .utf8)
         lastLoadedContent = newText
         onReload(validated)
@@ -116,7 +116,7 @@ final class ConfigWatcher {
         guard let text = try? String(contentsOfFile: configPath, encoding: .utf8) else { return }
         guard text != lastLoadedContent else { return }
         do {
-            let parsed = try PaperStripConfig.parse(toml: text)
+            let parsed = try FilmWMConfig.parse(toml: text)
             lastLoadedContent = text
             Log.info("Hot-reloaded config from \(configPath)")
             onReload(parsed)
@@ -135,7 +135,7 @@ final class ConfigWatcher {
     private func ensureConfigFileExists() {
         ensureDirectoryExists()
         if !FileManager.default.fileExists(atPath: configPath) {
-            let content = PaperStripConfig.defaultTOMLTemplate()
+            let content = FilmWMConfig.defaultTOMLTemplate()
             do {
                 try content.write(toFile: configPath, atomically: true, encoding: .utf8)
                 Log.info("Created default config at \(configPath)")

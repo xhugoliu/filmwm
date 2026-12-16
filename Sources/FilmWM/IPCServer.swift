@@ -1,11 +1,11 @@
 import Darwin
 import Foundation
-import PaperStripCore
+import FilmWMCore
 
 /// Lightweight newline-delimited JSON Unix Domain Socket IPC server.
 final class IPCServer: @unchecked Sendable {
     private let socketPath: String
-    private let queue = DispatchQueue(label: "io.github.paperstrip.ipc", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "io.github.filmwm.ipc", qos: .userInitiated)
     private let handler: @Sendable (IPCRequest) async -> IPCResponse
     private var listenFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?

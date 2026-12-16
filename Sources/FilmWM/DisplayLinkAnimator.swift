@@ -1,6 +1,6 @@
 import AppKit
 import Foundation
-import PaperStripCore
+import FilmWMCore
 import QuartzCore
 
 /// Display-refresh-synced (VSync) rigid-strip animation driver backed by AppKit's `CADisplayLink`.
@@ -89,7 +89,7 @@ final class DisplayLinkAnimator: NSObject {
         if latencyActivity == nil {
             latencyActivity = ProcessInfo.processInfo.beginActivity(
                 options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-                reason: "PaperStrip VSync window animation"
+                reason: "FilmWM VSync window animation"
             )
         }
 

@@ -1,5 +1,5 @@
 import Foundation
-import PaperStripCore
+import FilmWMCore
 
 /// Per-PID isolated asynchronous Accessibility writer with frame coalescing.
 /// Prevents a slow or unresponsive application from stalling layout updates for other windows.
@@ -56,7 +56,7 @@ final class AXWindowWriter: @unchecked Sendable {
                 queue = existing
             } else {
                 queue = DispatchQueue(
-                    label: "io.github.paperstrip.axwriter.pid.\(pid)",
+                    label: "io.github.filmwm.axwriter.pid.\(pid)",
                     qos: .userInteractive
                 )
                 queuesByPID[pid] = queue
@@ -93,7 +93,7 @@ final class AXWindowWriter: @unchecked Sendable {
                 queue = existing
             } else {
                 queue = DispatchQueue(
-                    label: "io.github.paperstrip.axwriter.pid.\(pid)",
+                    label: "io.github.filmwm.axwriter.pid.\(pid)",
                     qos: .userInteractive
                 )
                 queuesByPID[pid] = queue
@@ -118,7 +118,7 @@ final class AXWindowWriter: @unchecked Sendable {
         }
     }
 
-    /// Restores `AXEnhancedUserInterface` for all PIDs suppressed by PaperStrip (called on shutdown).
+    /// Restores `AXEnhancedUserInterface` for all PIDs suppressed by FilmWM (called on shutdown).
     func restoreAllEnhancedUI() {
         var toRestore: [(pid_t, DispatchQueue)] = []
 
@@ -162,7 +162,7 @@ final class AXWindowWriter: @unchecked Sendable {
                 queue = existing
             } else {
                 queue = DispatchQueue(
-                    label: "io.github.paperstrip.axwriter.pid.\(job.pid)",
+                    label: "io.github.filmwm.axwriter.pid.\(job.pid)",
                     qos: .userInteractive
                 )
                 queuesByPID[job.pid] = queue
@@ -198,7 +198,7 @@ final class AXWindowWriter: @unchecked Sendable {
             pendingByWindow[job.windowID] = job
             if queuesByPID[job.pid] == nil {
                 queuesByPID[job.pid] = DispatchQueue(
-                    label: "io.github.paperstrip.axwriter.pid.\(job.pid)",
+                    label: "io.github.filmwm.axwriter.pid.\(job.pid)",
                     qos: .userInteractive
                 )
             }

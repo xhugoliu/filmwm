@@ -1,4 +1,4 @@
-# PaperStrip Documentation
+# FilmWM Documentation
 
 This documentation set is structured for fast, targeted lookup by both human contributors and AI coding agents.
 

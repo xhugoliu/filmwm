@@ -1,5 +1,5 @@
 import Testing
-@testable import PaperStripCore
+@testable import FilmWMCore
 
 @Suite("Strip Layout Engine")
 struct StripLayoutEngineTests {

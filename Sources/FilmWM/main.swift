@@ -1,10 +1,10 @@
 import AppKit
 import Darwin
 import Foundation
-import PaperStripCore
+import FilmWMCore
 
 @MainActor
-final class PaperStripAppDelegate: NSObject, NSApplicationDelegate {
+final class FilmWMAppDelegate: NSObject, NSApplicationDelegate {
     private let configPath: String
     private var controller: WindowController?
     private var signalSources: [DispatchSourceSignal] = []
@@ -19,7 +19,7 @@ final class PaperStripAppDelegate: NSObject, NSApplicationDelegate {
         let ctrl = WindowController(configPath: configPath)
         controller = ctrl
         ctrl.start()
-        Log.info("PaperStrip \(PaperStripPaths.appVersion) started (config: \(configPath))")
+        Log.info("FilmWM \(FilmWMPaths.appVersion) started (config: \(configPath))")
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -43,17 +43,17 @@ final class PaperStripAppDelegate: NSObject, NSApplicationDelegate {
 
 private func parseLaunchArguments() -> (configPath: String, shouldExit: Bool, exitCode: Int32) {
     let args = Array(CommandLine.arguments.dropFirst())
-    var configPath = PaperStripPaths.configFilePath()
+    var configPath = FilmWMPaths.configFilePath()
     var checkOnly = false
 
     var i = 0
     while i < args.count {
         switch args[i] {
         case "-v", "--version":
-            print("paperstrip \(PaperStripPaths.appVersion)")
+            print("filmwm \(FilmWMPaths.appVersion)")
             return (configPath, true, 0)
         case "--print-default-config":
-            print(PaperStripConfig.defaultTOMLTemplate())
+            print(FilmWMConfig.defaultTOMLTemplate())
             return (configPath, true, 0)
         case "--config":
             if i + 1 < args.count {
@@ -67,10 +67,10 @@ private func parseLaunchArguments() -> (configPath: String, shouldExit: Bool, ex
             checkOnly = true
         case "-h", "--help":
             print("""
-            PaperStrip \(PaperStripPaths.appVersion) — Minimal horizontal scrolling window manager for macOS
+            FilmWM \(FilmWMPaths.appVersion) — Minimal horizontal scrolling window manager for macOS
 
             Usage:
-              paperstrip [--config <path>] [--check-config] [--print-default-config] [--version]
+              filmwm [--config <path>] [--check-config] [--print-default-config] [--version]
             """)
             return (configPath, true, 0)
         default:
@@ -82,7 +82,7 @@ private func parseLaunchArguments() -> (configPath: String, shouldExit: Bool, ex
     if checkOnly {
         do {
             let text = try String(contentsOfFile: configPath, encoding: .utf8)
-            let parsed = try PaperStripConfig.parse(toml: text)
+            let parsed = try FilmWMConfig.parse(toml: text)
             print("OK: \(configPath) (\(parsed.hotkeys.count) hotkeys, gap=\(Int(parsed.layout.gap)))")
             return (configPath, true, 0)
         } catch {
@@ -103,7 +103,7 @@ MainActor.assumeIsolated {
     let app = NSApplication.shared
     // Strictly background accessory: no Dock icon, no menu bar icon, never touches macOS menu bar.
     app.setActivationPolicy(.accessory)
-    let delegate = PaperStripAppDelegate(configPath: launch.configPath)
+    let delegate = FilmWMAppDelegate(configPath: launch.configPath)
     app.delegate = delegate
     withExtendedLifetime(delegate) {
         app.run()

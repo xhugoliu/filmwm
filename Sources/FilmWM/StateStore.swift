@@ -1,16 +1,16 @@
 import Darwin
 import Foundation
-import PaperStripCore
+import FilmWMCore
 
 /// Thread-safe, atomic JSON persistence for `PersistedStripSnapshot`.
 /// Normal updates are written off `@MainActor` on a utility queue; shutdown flushes synchronously.
 final class StateStore: @unchecked Sendable {
     let statePath: String
-    private let queue = DispatchQueue(label: "io.github.paperstrip.state", qos: .utility)
+    private let queue = DispatchQueue(label: "io.github.filmwm.state", qos: .utility)
     private let lock = NSLock()
     private var lastSavedSnapshot: PersistedStripSnapshot?
 
-    init(statePath: String = PaperStripPaths.stateFilePath()) {
+    init(statePath: String = FilmWMPaths.stateFilePath()) {
         self.statePath = statePath
     }
 

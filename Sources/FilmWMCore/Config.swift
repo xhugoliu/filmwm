@@ -105,7 +105,7 @@ public struct RulesConfig: Codable, Equatable, Sendable {
     }
 }
 
-public struct PaperStripConfig: Codable, Equatable, Sendable {
+public struct FilmWMConfig: Codable, Equatable, Sendable {
     public var layout: LayoutConfig
     public var focus: FocusConfig
     public var animation: AnimationConfig
@@ -116,7 +116,7 @@ public struct PaperStripConfig: Codable, Equatable, Sendable {
         layout: LayoutConfig = LayoutConfig(),
         focus: FocusConfig = FocusConfig(),
         animation: AnimationConfig = AnimationConfig(),
-        hotkeys: [Action: HotkeySpec] = PaperStripConfig.defaultHotkeys,
+        hotkeys: [Action: HotkeySpec] = FilmWMConfig.defaultHotkeys,
         rules: RulesConfig = RulesConfig()
     ) {
         self.layout = layout
@@ -135,9 +135,9 @@ public struct PaperStripConfig: Codable, Equatable, Sendable {
         .toggleFullWidth: HotkeySpec(modifiers: [.control, .option], keyCode: 0x03, keyName: "F"),
     ]
 
-    public static func parse(toml: String) throws -> PaperStripConfig {
+    public static func parse(toml: String) throws -> FilmWMConfig {
         let root = try MinimalTOMLParser.parse(toml)
-        var config = PaperStripConfig()
+        var config = FilmWMConfig()
 
         if let layoutTable = root["layout"]?.tableValue {
             if let v = layoutTable["gap"]?.doubleValue {
@@ -203,7 +203,7 @@ public struct PaperStripConfig: Codable, Equatable, Sendable {
                         continue
                     }
                     parsedHotkeys[action] = try HotkeySpec.parse(trimmed)
-                } else if let defaultBinding = PaperStripConfig.defaultHotkeys[action] {
+                } else if let defaultBinding = FilmWMConfig.defaultHotkeys[action] {
                     parsedHotkeys[action] = defaultBinding
                 }
             }
@@ -257,7 +257,7 @@ public struct PaperStripConfig: Codable, Equatable, Sendable {
     /// Canonical TOML template generated on first run if no config exists.
     public static func defaultTOMLTemplate() -> String {
         """
-        # PaperStrip configuration
+        # FilmWM configuration
         # Save this file to trigger automatic hot-reload.
 
         [layout]
@@ -292,7 +292,7 @@ public struct PaperStripConfig: Codable, Equatable, Sendable {
     }
 }
 
-public enum PaperStripPaths {
+public enum FilmWMPaths {
     public static let appVersion = "0.1.0"
 
     public static func configDirectory(
@@ -300,16 +300,16 @@ public enum PaperStripPaths {
         homeDirectory: String = NSHomeDirectory()
     ) -> String {
         if let xdg = environment["XDG_CONFIG_HOME"], !xdg.isEmpty {
-            return (xdg as NSString).appendingPathComponent("paperstrip")
+            return (xdg as NSString).appendingPathComponent("filmwm")
         }
-        return (homeDirectory as NSString).appendingPathComponent(".config/paperstrip")
+        return (homeDirectory as NSString).appendingPathComponent(".config/filmwm")
     }
 
     public static func configFilePath(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: String = NSHomeDirectory()
     ) -> String {
-        if let explicit = environment["PAPERSTRIP_CONFIG"], !explicit.isEmpty {
+        if let explicit = environment["FILMWM_CONFIG"], !explicit.isEmpty {
             return explicit
         }
         return (configDirectory(environment: environment, homeDirectory: homeDirectory) as NSString)
@@ -321,30 +321,30 @@ public enum PaperStripPaths {
         homeDirectory: String = NSHomeDirectory(),
         uid: UInt32 = getuid()
     ) -> String {
-        if let explicit = environment["PAPERSTRIP_SOCKET"], !explicit.isEmpty {
+        if let explicit = environment["FILMWM_SOCKET"], !explicit.isEmpty {
             return explicit
         }
         let cacheCandidate = (homeDirectory as NSString)
-            .appendingPathComponent("Library/Caches/paperstrip/ipc.sock")
+            .appendingPathComponent("Library/Caches/filmwm/ipc.sock")
         // macOS sockaddr_un.sun_path max length is 104 bytes including NUL terminator.
         if cacheCandidate.utf8.count < 96 {
             return cacheCandidate
         }
-        return "/tmp/paperstrip-\(uid).sock"
+        return "/tmp/filmwm-\(uid).sock"
     }
 
     public static func stateFilePath(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         homeDirectory: String = NSHomeDirectory()
     ) -> String {
-        if let explicit = environment["PAPERSTRIP_STATE"], !explicit.isEmpty {
+        if let explicit = environment["FILMWM_STATE"], !explicit.isEmpty {
             return explicit
         }
         if let xdgState = environment["XDG_STATE_HOME"], !xdgState.isEmpty {
-            return ((xdgState as NSString).appendingPathComponent("paperstrip") as NSString)
+            return ((xdgState as NSString).appendingPathComponent("filmwm") as NSString)
                 .appendingPathComponent("state.json")
         }
         return (homeDirectory as NSString)
-            .appendingPathComponent("Library/Application Support/paperstrip/state.json")
+            .appendingPathComponent("Library/Application Support/filmwm/state.json")
     }
 }

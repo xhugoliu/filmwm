@@ -1,6 +1,6 @@
 # macOS Accessibility & WindowServer Pitfalls
 
-This document records every non-obvious macOS Accessibility (`AXUIElement`), Electron/Chromium, and WindowServer pitfall discovered and empirically measured while building PaperStrip on Apple Silicon (macOS 27.2).
+This document records every non-obvious macOS Accessibility (`AXUIElement`), Electron/Chromium, and WindowServer pitfall discovered and empirically measured while building FilmWM on Apple Silicon (macOS 27.2).
 
 **Read this before modifying `AXBridge.swift`, `AXWindowWriter.swift`, `DisplayLinkAnimator.swift`, `WindowController.swift`, or `LayoutAnimator.swift`.**
 
@@ -112,7 +112,7 @@ This document records every non-obvious macOS Accessibility (`AXUIElement`), Ele
 - **Symptom**: Stopping the daemon while windows are parked at `x = -w + 1` or `x = screenMaxX - 1` leaves apps unreachable outside the display.
 - **Required Invariant**:
   - `WindowController.shutdown()` must call `writer.cancelAllAndDrain()` followed by synchronous `rescueAllWindows(synchronous: true)` before exiting.
-  - Provide `paperstripctl rescue` for on-demand recovery.
+  - Provide `filmwmctl rescue` for on-demand recovery.
 
 ---
 
@@ -128,5 +128,5 @@ This document records every non-obvious macOS Accessibility (`AXUIElement`), Ele
 
 - **Symptom**: Every rebuild signed with `codesign --sign -` changes the binary's `cdhash`, forcing the user to manually re-toggle Accessibility permission in System Settings.
 - **Fix**:
-  - Run `./scripts/setup-signing.sh` once to create a local self-signed code-signing identity (`PaperStrip Local Dev`) in `login.keychain-db`.
-  - `./scripts/bundle.sh` automatically detects and signs with it, pinning the Designated Requirement to the stable certificate leaf hash (`identifier "io.github.paperstrip.app" and certificate leaf = H"..."`) so Accessibility permission persists across all future rebuilds.
+  - Run `./scripts/setup-signing.sh` once to create a local self-signed code-signing identity (`FilmWM Local Dev`) in `login.keychain-db`.
+  - `./scripts/bundle.sh` automatically detects and signs with it, pinning the Designated Requirement to the stable certificate leaf hash (`identifier "io.github.filmwm.app" and certificate leaf = H"..."`) so Accessibility permission persists across all future rebuilds.

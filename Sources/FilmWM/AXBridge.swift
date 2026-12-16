@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
-import PaperStripCore
+import FilmWMCore
 
 @_silgen_name("_AXUIElementGetWindow")
 private func _AXUIElementGetWindow(

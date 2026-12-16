@@ -1,6 +1,6 @@
 import Foundation
 
-/// Keyboard actions exposed by PaperStrip.
+/// Keyboard actions exposed by FilmWM.
 public enum Action: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
     case focusLeft = "focus_left"
     case focusRight = "focus_right"
