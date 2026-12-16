@@ -43,16 +43,17 @@ fi
 VER_INTERP='#{version}'
 TAG_TEMPLATE="${TAG//$VERSION/$VER_INTERP}"
 ARTIFACT_TEMPLATE="${ARTIFACT//$VERSION/$VER_INTERP}"
+OWNER="${REPO%%/*}"
 
 if [[ "$NOTARIZED" == "true" ]]; then
   QUARANTINE_NOTE=""
 else
-  QUARANTINE_NOTE='
+  QUARANTINE_NOTE="
 
     This release is ad-hoc signed (not Apple-notarized). If macOS Gatekeeper blocks launch:
       xattr -dr com.apple.quarantine /Applications/FilmWM.app
     Or install with:
-      brew install --cask --no-quarantine filmwm'
+      brew install --cask --no-quarantine ${OWNER}/tap/filmwm"
 fi
 
 CASK_CONTENT="$(cat <<EOF
@@ -62,19 +63,24 @@ cask "filmwm" do
 
   url "https://github.com/${REPO}/releases/download/${TAG_TEMPLATE}/${ARTIFACT_TEMPLATE}"
   name "FilmWM"
-  desc "Minimal, zero-dependency, keyboard-first horizontal filmstrip window manager"
+  desc "Keyboard-first horizontal filmstrip scrolling window manager"
   homepage "https://github.com/${REPO}"
 
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
   depends_on arch: :arm64
-  depends_on macos: ">= :sonoma"
+  depends_on macos: :sonoma
 
   app "FilmWM.app"
   binary "#{appdir}/FilmWM.app/Contents/MacOS/filmwmctl"
 
   zap trash: [
+    "~/.config/filmwm",
     "~/Library/Application Support/filmwm",
     "~/Library/Caches/filmwm",
-    "~/.config/filmwm",
   ]
 
   caveats <<~EOS

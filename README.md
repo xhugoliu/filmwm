@@ -37,7 +37,33 @@ A clean-room, zero-dependency, keyboard-first horizontal filmstrip scrolling win
 | Cycle width (`0.382` / `0.5` / `0.618`) | `Control+Option+R` |
 | Toggle full width | `Control+Option+F` |
 
-## Build & Package (Swift Command Line Tools only — no Xcode required)
+## Install
+
+> **Note**: Do not run two tiling window managers at the same time (quit any existing window manager before launching FilmWM).
+
+### Homebrew (Recommended, Apple Silicon)
+
+```bash
+brew tap xhugoliu/tap
+brew trust xhugoliu/tap
+brew install --cask --no-quarantine xhugoliu/tap/filmwm
+```
+
+This installs `/Applications/FilmWM.app` and automatically links `filmwmctl` into `/opt/homebrew/bin/filmwmctl`. To upgrade later: `brew upgrade --cask filmwm`.
+
+### GitHub Releases (DMG / ZIP)
+
+Download `FilmWM-v*-arm64.dmg` (or `.zip`) from [GitHub Releases](https://github.com/xhugoliu/filmwm/releases/latest), drag `FilmWM.app` into `/Applications`, and run:
+
+```bash
+# Optional CLI symlink
+ln -sf /Applications/FilmWM.app/Contents/MacOS/filmwmctl /opt/homebrew/bin/filmwmctl
+
+# Remove Gatekeeper quarantine for ad-hoc signed releases
+xattr -dr com.apple.quarantine /Applications/FilmWM.app
+```
+
+### Build from Source (Swift Command Line Tools only — no Xcode required)
 
 ```bash
 # Run unit tests (works with Command Line Tools alone, no Xcode needed)
@@ -49,16 +75,15 @@ A clean-room, zero-dependency, keyboard-first horizontal filmstrip scrolling win
 
 # Build release binaries and assemble build/FilmWM.app
 ./scripts/bundle.sh
-```
 
-### Local Install
-
-> **Note**: Do not run two tiling window managers at the same time (quit any existing window manager before launching FilmWM).
-
-```bash
+# Install locally
 cp -R build/FilmWM.app /Applications/FilmWM.app
 ln -sf /Applications/FilmWM.app/Contents/MacOS/filmwmctl /opt/homebrew/bin/filmwmctl
+```
 
+### First Launch
+
+```bash
 # Optional: copy starter config (otherwise generated automatically on first run)
 mkdir -p ~/.config/filmwm
 cp config.example.toml ~/.config/filmwm/config.toml
