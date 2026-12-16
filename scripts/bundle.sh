@@ -4,22 +4,47 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="FilmWM"
 BUNDLE_ID="io.github.filmwm.app"
-VERSION="0.1.0"
 OUT_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$OUT_DIR/$APP_NAME.app"
 ICON_FILE="$ROOT_DIR/Assets/AppIcon.icns"
 
 cd "$ROOT_DIR"
 
+DEFAULT_VERSION="$(sed -nE 's/^[[:space:]]*public static let appVersion = "([^"]+)"/\1/p' "$ROOT_DIR/Sources/FilmWMCore/Config.swift" | head -n 1)"
+if [[ -z "$DEFAULT_VERSION" ]]; then
+  echo "Error: failed to read appVersion from Sources/FilmWMCore/Config.swift" >&2
+  exit 1
+fi
+
+VERSION="${FILMWM_VERSION:-$DEFAULT_VERSION}"
+VERSION="${VERSION#v}"
+BUILD_NUMBER="${FILMWM_BUILD_NUMBER:-1}"
+BUILD_ARCHS="${BUILD_ARCHS:-arm64}"
+
+BUILD_CMD=(swift build -c release)
+BIN_PATH_CMD=(swift build -c release)
+read -r -a ARCH_ARRAY <<< "$BUILD_ARCHS"
+for arch in "${ARCH_ARRAY[@]}"; do
+  if [[ -n "$arch" ]]; then
+    BUILD_CMD+=(--arch "$arch")
+    BIN_PATH_CMD+=(--arch "$arch")
+  fi
+done
+BIN_PATH_CMD+=(--show-bin-path)
+
+if [[ "${SWIFT_WARNINGS_AS_ERRORS:-0}" == "1" ]]; then
+  BUILD_CMD+=(-Xswiftc -warnings-as-errors)
+fi
+
 if [[ ! -f "$ICON_FILE" ]]; then
   echo "==> Generating macOS AppIcon.icns..."
   "$ROOT_DIR/scripts/generate-icon.swift" "$ROOT_DIR"
 fi
 
-echo "==> Building release binaries (swift build -c release)..."
-swift build -c release
+echo "==> Building release binaries (version=${VERSION}, build=${BUILD_NUMBER}, archs=${BUILD_ARCHS})..."
+"${BUILD_CMD[@]}"
 
-BIN_DIR="$(swift build -c release --show-bin-path)"
+BIN_DIR="$("${BIN_PATH_CMD[@]}")"
 DAEMON_BIN="$BIN_DIR/filmwm"
 CLI_BIN="$BIN_DIR/filmwmctl"
 
@@ -60,7 +85,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -81,16 +106,39 @@ if [[ -z "$SIGN_IDENTITY" ]]; then
   fi
 fi
 
-if [[ "$SIGN_IDENTITY" == "-" ]]; then
-  echo "==> Ad-hoc code signing (tip: run ./scripts/setup-signing.sh once to keep Accessibility trust across rebuilds)..."
-  codesign --force --deep --sign - "$APP_BUNDLE"
-else
-  echo "==> Code signing with \"$SIGN_IDENTITY\"..."
-  codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+ENABLE_HARDENED_RUNTIME="${CODESIGN_HARDENED_RUNTIME:-0}"
+if [[ "$SIGN_IDENTITY" == "Developer ID Application:"* ]]; then
+  ENABLE_HARDENED_RUNTIME="1"
 fi
+
+sign_target() {
+  local target="$1"
+  local args=(--force --sign "$SIGN_IDENTITY")
+  if [[ -n "${CODESIGN_KEYCHAIN:-}" ]]; then
+    args+=(--keychain "$CODESIGN_KEYCHAIN")
+  fi
+  if [[ "$ENABLE_HARDENED_RUNTIME" == "1" ]]; then
+    args+=(--options runtime --timestamp)
+  fi
+  codesign "${args[@]}" "$target"
+}
+
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  echo "==> Ad-hoc code signing inside-out (tip: run ./scripts/setup-signing.sh once to keep Accessibility trust across rebuilds)..."
+else
+  echo "==> Code signing inside-out with \"$SIGN_IDENTITY\" (hardened_runtime=${ENABLE_HARDENED_RUNTIME})..."
+fi
+
+# Sign nested CLI binary first, then sign the outer .app bundle (avoids deprecated --deep).
+sign_target "$APP_BUNDLE/Contents/MacOS/filmwmctl"
+sign_target "$APP_BUNDLE"
+
+echo "==> Verifying code signature..."
+codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 
 echo "==> Bundle ready:"
 du -sh "$APP_BUNDLE" "$APP_BUNDLE/Contents/MacOS/FilmWM" "$APP_BUNDLE/Contents/MacOS/filmwmctl"
+lipo -info "$APP_BUNDLE/Contents/MacOS/FilmWM" "$APP_BUNDLE/Contents/MacOS/filmwmctl"
 echo ""
 echo "To install locally:"
 echo "  cp -R \"$APP_BUNDLE\" /Applications/FilmWM.app"

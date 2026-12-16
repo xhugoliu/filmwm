@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Test, Bundle & Smoke Check (macOS arm64)
+    runs-on: macos-26
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Show toolchain environment
+        run: |
+          uname -a
+          sw_vers
+          xcode-select -p
+          xcodebuild -version || true
+          swift --version
+
+      - name: Check repository invariants
+        run: |
+          set -euo pipefail
+          if [[ -f Package.resolved ]]; then
+            echo "Error: Package.resolved should not exist (zero external dependencies invariant)" >&2
+            exit 1
+          fi
+          if grep -Eq '\.package[[:space:]]*\(' Package.swift; then
+            echo "Error: Package.swift must not declare external package dependencies" >&2
+            exit 1
+          fi
+          if git grep -n -E '/Users/[A-Za-z0-9._-]+' -- ':!.github/workflows/ci.yml' ':!Tests/**'; then
+            echo "Error: found hardcoded macOS user home path in tracked files" >&2
+            exit 1
+          fi
+          echo "Repository invariants OK"
+
+      - name: Run unit tests (Swift Testing)
+        run: ./scripts/test.sh -Xswiftc -warnings-as-errors
+
+      - name: Build & sign FilmWM.app (Release, arm64, ad-hoc)
+        env:
+          BUILD_ARCHS: arm64
+          CODESIGN_IDENTITY: "-"
+          SWIFT_WARNINGS_AS_ERRORS: "1"
+          FILMWM_BUILD_NUMBER: ${{ github.run_number }}
+        run: ./scripts/bundle.sh
+
+      - name: Verify app bundle & run headless CLI smoke tests
+        run: |
+          set -euo pipefail
+          APP="build/FilmWM.app"
+          DAEMON="$APP/Contents/MacOS/FilmWM"
+          CLI="$APP/Contents/MacOS/filmwmctl"
+
+          plutil -lint "$APP/Contents/Info.plist"
+
+          for required in \
+            "$DAEMON" \
+            "$CLI" \
+            "$APP/Contents/Resources/AppIcon.icns" \
+            "$APP/Contents/Resources/LICENSE" \
+            "$APP/Contents/Resources/config.example.toml"; do
+            if [[ ! -f "$required" ]]; then
+              echo "Error: missing bundle file: $required" >&2
+              exit 1
+            fi
+          done
+
+          EXPECTED_VERSION="$(sed -nE 's/^[[:space:]]*public static let appVersion = "([^"]+)"/\1/p' Sources/FilmWMCore/Config.swift | head -n 1)"
+          PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+          DAEMON_VERSION="$("$DAEMON" --version)"
+          CLI_VERSION="$("$CLI" version)"
+
+          [[ "$PLIST_VERSION" == "$EXPECTED_VERSION" ]] || { echo "Info.plist version mismatch: $PLIST_VERSION != $EXPECTED_VERSION" >&2; exit 1; }
+          [[ "$DAEMON_VERSION" == "filmwm $EXPECTED_VERSION" ]] || { echo "Daemon version mismatch: $DAEMON_VERSION" >&2; exit 1; }
+          [[ "$CLI_VERSION" == "filmwmctl $EXPECTED_VERSION" ]] || { echo "CLI version mismatch: $CLI_VERSION" >&2; exit 1; }
+
+          [[ "$(lipo -archs "$DAEMON")" == "arm64" ]] || { echo "Unexpected daemon arch: $(lipo -archs "$DAEMON")" >&2; exit 1; }
+          [[ "$(lipo -archs "$CLI")" == "arm64" ]] || { echo "Unexpected CLI arch: $(lipo -archs "$CLI")" >&2; exit 1; }
+
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+          "$DAEMON" --check-config --config config.example.toml
+          "$DAEMON" --print-default-config > "$RUNNER_TEMP/default.toml"
+          "$DAEMON" --check-config --config "$RUNNER_TEMP/default.toml"
+          "$CLI" --help > /dev/null
+
+          echo "Bundle & headless smoke checks passed (v$EXPECTED_VERSION)"
+
+      - name: Verify ZIP, DMG & Homebrew Cask packaging
+        id: package
+        env:
+          WRITE_GITHUB_OUTPUT: "1"
+        run: |
+          set -euo pipefail
+          ./scripts/package-release.sh
+
+      - name: Validate Homebrew Cask syntax
+        run: |
+          set -euo pipefail
+          ./scripts/render-homebrew-cask.sh \
+            --version "${{ steps.package.outputs.version }}" \
+            --tag "${{ steps.package.outputs.tag }}" \
+            --repo "${{ github.repository }}" \
+            --artifact "${{ steps.package.outputs.dmg_name }}" \
+            --sha256 "${{ steps.package.outputs.dmg_sha256 }}" \
+            --notarized "false" \
+            --output "$RUNNER_TEMP/filmwm.rb"
+          ruby -c "$RUNNER_TEMP/filmwm.rb"
+
+      - name: Upload FilmWM.app archive artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.zip_path }}
+          archive: false
+          retention-days: 7

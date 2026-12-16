@@ -1,0 +1,405 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build (defaults to v<appVersion> from Config.swift)'
+        required: false
+        type: string
+      publish_release:
+        description: 'Create/update GitHub Release (leave unchecked for dry-run verification)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Package & Publish Release (macOS arm64)
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      dmg_name: ${{ steps.package.outputs.dmg_name }}
+      dmg_sha256: ${{ steps.package.outputs.dmg_sha256 }}
+      notarized: ${{ steps.signing.outputs.notarized }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      published: ${{ steps.publish.outputs.published }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve release metadata & validate version sync
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          CONFIG_VERSION="$(sed -nE 's/^[[:space:]]*public static let appVersion = "([^"]+)"/\1/p' Sources/FilmWMCore/Config.swift | head -n 1)"
+          if [[ -z "$CONFIG_VERSION" ]]; then
+            echo "Error: failed to read appVersion from Sources/FilmWMCore/Config.swift" >&2
+            exit 1
+          fi
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            TAG="$REF_NAME"
+            PUBLISH="true"
+          else
+            TAG="${INPUT_TAG:-v${CONFIG_VERSION}}"
+            PUBLISH="${INPUT_PUBLISH:-false}"
+          fi
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: tag '$TAG' must match semantic version format vX.Y.Z or vX.Y.Z-prerelease" >&2
+            exit 1
+          fi
+
+          TAG_VERSION="${TAG#v}"
+          if [[ "$TAG_VERSION" != "$CONFIG_VERSION" ]]; then
+            echo "Error: tag version ($TAG_VERSION) does not match FilmWMPaths.appVersion ($CONFIG_VERSION) in Sources/FilmWMCore/Config.swift" >&2
+            echo "Update Sources/FilmWMCore/Config.swift before tagging $TAG." >&2
+            exit 1
+          fi
+
+          IS_PRERELEASE="false"
+          if [[ "$TAG_VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          {
+            echo "tag=$TAG"
+            echo "version=$TAG_VERSION"
+            echo "is_prerelease=$IS_PRERELEASE"
+            echo "publish=$PUBLISH"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release metadata: tag=$TAG version=$TAG_VERSION prerelease=$IS_PRERELEASE publish=$PUBLISH"
+
+      - name: Run unit tests (Swift Testing)
+        run: ./scripts/test.sh -Xswiftc -warnings-as-errors
+
+      - name: Configure code signing & optional Apple notarization
+        id: signing
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$APPLE_CERTIFICATE_P12_BASE64" || -z "$APPLE_CERTIFICATE_PASSWORD" ]]; then
+            echo "Apple Developer certificate secrets not configured; using zero-config ad-hoc signing."
+            {
+              echo "signing_identity=-"
+              echo "keychain_path="
+              echo "notary_profile="
+              echo "notarized=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/filmwm-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          CERT_PATH="$RUNNER_TEMP/developer-id.p12"
+
+          echo "::add-mask::$KEYCHAIN_PASS"
+          printf '%s' "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          chmod 600 "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          # Prepend temporary keychain without dropping existing user keychains.
+          KEYCHAINS=("$KEYCHAIN_PATH")
+          while IFS= read -r line; do
+            trimmed="$(echo "$line" | sed -E 's/^[[:space:]]*"?([^"]+)"?[[:space:]]*$/\1/')"
+            [[ -n "$trimmed" ]] && KEYCHAINS+=("$trimmed")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${KEYCHAINS[@]}"
+
+          security import "$CERT_PATH" \
+            -k "$KEYCHAIN_PATH" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security
+
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          IDENTITY="$APPLE_SIGNING_IDENTITY"
+          if [[ -z "$IDENTITY" ]]; then
+            IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -nE 's/.*"((Developer ID Application:[^"]+))".*/\1/p' | head -n 1)"
+          fi
+          if [[ -z "$IDENTITY" ]]; then
+            echo "Error: could not locate a 'Developer ID Application' identity in imported certificate" >&2
+            exit 1
+          fi
+
+          NOTARY_PROFILE=""
+          NOTARIZED="false"
+          if [[ -n "$APPLE_NOTARY_KEY_BASE64" && -n "$APPLE_NOTARY_KEY_ID" && -n "$APPLE_NOTARY_ISSUER_ID" ]]; then
+            NOTARY_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+            printf '%s' "$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$NOTARY_KEY_PATH"
+            chmod 600 "$NOTARY_KEY_PATH"
+
+            NOTARY_PROFILE="filmwm-notary"
+            xcrun notarytool store-credentials "$NOTARY_PROFILE" \
+              --key "$NOTARY_KEY_PATH" \
+              --key-id "$APPLE_NOTARY_KEY_ID" \
+              --issuer "$APPLE_NOTARY_ISSUER_ID" \
+              --keychain "$KEYCHAIN_PATH"
+            NOTARIZED="true"
+            echo "Apple notarization enabled (App Store Connect API key)."
+          else
+            echo "Developer ID signing enabled (notarization secrets not configured)."
+          fi
+
+          {
+            echo "signing_identity=$IDENTITY"
+            echo "keychain_path=$KEYCHAIN_PATH"
+            echo "notary_profile=$NOTARY_PROFILE"
+            echo "notarized=$NOTARIZED"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build & sign FilmWM.app (Release, arm64)
+        env:
+          BUILD_ARCHS: arm64
+          FILMWM_VERSION: ${{ steps.meta.outputs.version }}
+          FILMWM_BUILD_NUMBER: ${{ github.run_number }}
+          SWIFT_WARNINGS_AS_ERRORS: "1"
+          CODESIGN_IDENTITY: ${{ steps.signing.outputs.signing_identity }}
+          CODESIGN_KEYCHAIN: ${{ steps.signing.outputs.keychain_path }}
+        run: ./scripts/bundle.sh
+
+      - name: Notarize & staple FilmWM.app (when Apple Notary is configured)
+        if: steps.signing.outputs.notarized == 'true'
+        env:
+          NOTARY_PROFILE: ${{ steps.signing.outputs.notary_profile }}
+          KEYCHAIN_PATH: ${{ steps.signing.outputs.keychain_path }}
+        run: |
+          set -euo pipefail
+          SUBMIT_ZIP="$RUNNER_TEMP/FilmWM-notarize.zip"
+          ditto -c -k --keepParent build/FilmWM.app "$SUBMIT_ZIP"
+          xcrun notarytool submit "$SUBMIT_ZIP" \
+            --keychain-profile "$NOTARY_PROFILE" \
+            --keychain "$KEYCHAIN_PATH" \
+            --wait
+          xcrun stapler staple build/FilmWM.app
+          xcrun stapler validate build/FilmWM.app
+          spctl --assess --type execute --verbose=4 build/FilmWM.app
+
+      - name: Smoke test bundled binaries
+        run: |
+          set -euo pipefail
+          APP="build/FilmWM.app"
+          plutil -lint "$APP/Contents/Info.plist"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          [[ "$("$APP/Contents/MacOS/FilmWM" --version)" == "filmwm ${{ steps.meta.outputs.version }}" ]]
+          [[ "$("$APP/Contents/MacOS/filmwmctl" version)" == "filmwmctl ${{ steps.meta.outputs.version }}" ]]
+          "$APP/Contents/MacOS/FilmWM" --check-config --config config.example.toml
+
+      - name: Package ZIP, DMG & SHA256SUMS
+        id: package
+        env:
+          FILMWM_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          CODESIGN_IDENTITY: ${{ steps.signing.outputs.signing_identity }}
+          CODESIGN_KEYCHAIN: ${{ steps.signing.outputs.keychain_path }}
+          NOTARY_KEYCHAIN_PROFILE: ${{ steps.signing.outputs.notary_profile }}
+          WRITE_GITHUB_OUTPUT: "1"
+        run: ./scripts/package-release.sh
+
+      - name: Render & validate Homebrew Cask file
+        run: |
+          set -euo pipefail
+          ./scripts/render-homebrew-cask.sh \
+            --version "${{ steps.meta.outputs.version }}" \
+            --tag "${{ steps.meta.outputs.tag }}" \
+            --repo "${{ github.repository }}" \
+            --artifact "${{ steps.package.outputs.dmg_name }}" \
+            --sha256 "${{ steps.package.outputs.dmg_sha256 }}" \
+            --notarized "${{ steps.signing.outputs.notarized }}" \
+            --output "build/release/filmwm.rb"
+          ruby -c build/release/filmwm.rb
+
+      - name: Upload release bundle workflow artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: filmwm-release-${{ steps.meta.outputs.tag }}-${{ steps.package.outputs.arch_label }}
+          path: build/release/
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        id: publish
+        if: steps.meta.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          NOTARIZED: ${{ steps.signing.outputs.notarized }}
+          ZIP_NAME: ${{ steps.package.outputs.zip_name }}
+          ZIP_PATH: ${{ steps.package.outputs.zip_path }}
+          DMG_NAME: ${{ steps.package.outputs.dmg_name }}
+          DMG_PATH: ${{ steps.package.outputs.dmg_path }}
+          CHECKSUM_PATH: ${{ steps.package.outputs.checksum_path }}
+        run: |
+          set -euo pipefail
+
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "## FilmWM ${TAG} (macOS Apple Silicon / arm64)"
+            echo ""
+            echo "### Installation"
+            echo "1. Download \`${DMG_NAME}\` (or \`${ZIP_NAME}\`) and drag \`FilmWM.app\` into \`/Applications\`."
+            echo "2. Optional CLI symlink:"
+            echo '   ```bash'
+            echo '   ln -sf /Applications/FilmWM.app/Contents/MacOS/filmwmctl /opt/homebrew/bin/filmwmctl'
+            echo '   ```'
+            if [[ "$NOTARIZED" != "true" ]]; then
+              echo "3. **Ad-hoc signed build**: remove Gatekeeper quarantine once before launching:"
+              echo '   ```bash'
+              echo '   xattr -dr com.apple.quarantine /Applications/FilmWM.app'
+              echo '   ```'
+              echo "4. Launch FilmWM and grant **Accessibility** permission in **System Settings → Privacy & Security → Accessibility**."
+            else
+              echo "3. Launch FilmWM and grant **Accessibility** permission in **System Settings → Privacy & Security → Accessibility**."
+            fi
+            echo ""
+            echo "### Checksums (\`SHA256SUMS.txt\`)"
+            echo '```text'
+            cat "$CHECKSUM_PATH"
+            echo '```'
+          } > "$NOTES_FILE"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading/replacing assets..."
+            gh release upload "$TAG" "$DMG_PATH" "$ZIP_PATH" "$CHECKSUM_PATH" --clobber
+          else
+            CREATE_ARGS=(
+              "$TAG"
+              "$DMG_PATH"
+              "$ZIP_PATH"
+              "$CHECKSUM_PATH"
+              --target "$GITHUB_SHA"
+              --title "FilmWM ${TAG}"
+              --notes-file "$NOTES_FILE"
+              --generate-notes
+            )
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "${CREATE_ARGS[@]}"
+          fi
+
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+      - name: Cleanup temporary signing credentials
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/FilmWM-notarize.zip"
+          if [[ -f "$RUNNER_TEMP/filmwm-signing.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/filmwm-signing.keychain-db" || rm -f "$RUNNER_TEMP/filmwm-signing.keychain-db"
+          fi
+
+  homebrew-cask:
+    name: Update Homebrew Cask (optional tap)
+    needs: release
+    if: needs.release.outputs.published == 'true' && needs.release.outputs.is_prerelease == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check Homebrew Tap configuration
+        id: check
+        env:
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$TAP_REPO" && -n "$TAP_TOKEN" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "Homebrew tap auto-publish enabled for $TAP_REPO."
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Homebrew Cask Auto-Publish Skipped (Not Configured Yet)"
+              echo ""
+              echo "To enable automatic Homebrew Cask updates on every stable release, configure:"
+              echo "- Repository Variable \`HOMEBREW_TAP_REPO\` (e.g. \`xhugoliu/homebrew-tap\`)"
+              echo "- Repository Secret \`HOMEBREW_TAP_TOKEN\` (PAT with \`contents: write\` on the tap repo)"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "Skipping Homebrew Cask update (HOMEBREW_TAP_REPO / HOMEBREW_TAP_TOKEN not configured)."
+          fi
+
+      - name: Checkout FilmWM scripts
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v7
+        with:
+          path: filmwm
+
+      - name: Checkout Homebrew Tap repository
+        if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ vars.HOMEBREW_TAP_REPO }}
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Render & push Casks/filmwm.rb
+        if: steps.check.outputs.enabled == 'true'
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          TAG: ${{ needs.release.outputs.tag }}
+          DMG_NAME: ${{ needs.release.outputs.dmg_name }}
+          DMG_SHA256: ${{ needs.release.outputs.dmg_sha256 }}
+          NOTARIZED: ${{ needs.release.outputs.notarized }}
+        run: |
+          set -euo pipefail
+          ./filmwm/scripts/render-homebrew-cask.sh \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --repo "${{ github.repository }}" \
+            --artifact "$DMG_NAME" \
+            --sha256 "$DMG_SHA256" \
+            --notarized "$NOTARIZED" \
+            --output "tap/Casks/filmwm.rb"
+
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c tap/Casks/filmwm.rb
+          fi
+
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git diff --quiet -- Casks/filmwm.rb && [[ -z "$(git ls-files --others --exclude-standard Casks/filmwm.rb)" ]]; then
+            echo "Casks/filmwm.rb is already up to date."
+            exit 0
+          fi
+
+          git add Casks/filmwm.rb
+          git commit -m "filmwm ${VERSION}"
+          git push
