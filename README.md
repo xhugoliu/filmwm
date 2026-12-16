@@ -15,6 +15,7 @@ A clean-room, zero-dependency, keyboard-first horizontal scrolling window manage
   - Preserves each app's initial window width (`default_width = "app"`) and learns settled min/max width bounds for fixed-width macOS windows (e.g., System Settings, Music) so adjacent gaps stay symmetrical.
   - Cycles through golden-ratio width presets (`0.38195`, `0.5`, `0.61804`) and full-width toggle (restoring previous width).
   - Offscreen windows park cleanly with a `1px` sliver inside screen borders and are automatically rescued back on screen upon daemon quit.
+  - Persists strip ordering, column widths, learned constraints, and focus across PaperStrip restarts (and remembers departed slots so restarted or unhidden apps return to their original strip positions).
 - **VSync-locked rigid-strip transitions**: Smooth finite-duration `easeOutCubic` transitions (`180ms` default) driven by AppKit `CADisplayLink` with zero idle CPU, keeping all visible windows pixel-locked at exact `gap` spacing on every frame (can be toggled off via `animation.enabled = false`).
 - **Minimal global hotkeys**: Uses `Carbon RegisterEventHotKey` for only the 6 keys you configure (no `CGEventTap`, no Input Monitoring permission needed, zero interception of other shortcuts).
 - **Hot-reloading TOML config**: Edit `~/.config/paperstrip/config.toml` and save to apply immediately (built-in lightweight TOML parser, no external libraries).
@@ -88,6 +89,6 @@ paperstripctl quit
 - [docs/development.md](./docs/development.md) — Local build, testing without Xcode, dev code signing, and 16ms WindowServer frame tracing
 
 Source layout:
-- `Sources/PaperStripCore/` — Platform-independent pure Swift core (`MinimalTOMLParser`, `PaperStripConfig`, `HotkeySpec`, `RuleEngine`, `StripState`, `StripLayoutEngine`, `StripAnimationEngine`, `IPCProtocol`), covered by unit tests in `Tests/PaperStripCoreTests/`.
-- `Sources/PaperStrip/` — Headless macOS daemon (`AXBridge`, `AXWindowWriter`, `DisplayLinkAnimator`, `HotkeyManager`, `ConfigWatcher`, `IPCServer`, `WindowController`).
+- `Sources/PaperStripCore/` — Platform-independent pure Swift core (`MinimalTOMLParser`, `PaperStripConfig`, `HotkeySpec`, `RuleEngine`, `StripState`, `StripLayoutEngine`, `StripSessionMemory`, `StripAnimationEngine`, `IPCProtocol`), covered by unit tests in `Tests/PaperStripCoreTests/`.
+- `Sources/PaperStrip/` — Headless macOS daemon (`AXBridge`, `AXWindowWriter`, `DisplayLinkAnimator`, `HotkeyManager`, `ConfigWatcher`, `StateStore`, `IPCServer`, `WindowController`).
 - `Sources/PaperStripCLI/` — Lightweight Unix socket client (`paperstripctl`).

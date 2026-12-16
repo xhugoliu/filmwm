@@ -19,6 +19,7 @@ PaperStripCore (pure Swift, Foundation only — 100% unit-testable)
 | `Config.swift` | `PaperStripConfig` schema, defaults, validation, XDG config path, and Unix socket path resolution. |
 | `RuleEngine.swift` | Evaluates window metadata into `.tile`, `.float`, or `.ignore` (filters non-standard surfaces, minimized, fullscreen, tiny popups). |
 | `StripLayoutEngine.swift` | `StripState` (ordered columns, focus, wrap-around, preset cycling, min/max width constraint learning) + `StripLayoutEngine` (centered strip solver, 1px edge parking, offscreen `rescueFrame`). |
+| `StripPersistence.swift` | `PersistedStripSnapshot` + `StripSessionMemory` (exact `WindowID` / `(bundleID, title)` / `bundleID` startup restoration and neighbor-anchored departed-slot memory for restarted/unhidden apps). |
 | `LayoutAnimator.swift` | `InstantLayoutAnimator` + `StripAnimationEngine` (finite-duration `easeOutCubic` rigid-strip logical interpolator with per-frame parking clamp and wrap-around entry). |
 | `IPCProtocol.swift` | `Codable` newline-delimited JSON request/response models shared by daemon and CLI. |
 
@@ -32,6 +33,7 @@ PaperStripCore (pure Swift, Foundation only — 100% unit-testable)
 | `DisplayLinkAnimator.swift` | `CADisplayLink` VSync clock (`NSScreen.displayLink`) with `.latencyCritical` activity while animating and `link.targetTimestamp` pacing. |
 | `HotkeyManager.swift` | Registers only configured shortcuts via Carbon `RegisterEventHotKey`. |
 | `ConfigWatcher.swift` | Watches `~/.config/paperstrip/` directory via `DispatchSource` so atomic editor saves (`rename`) hot-reload reliably; persists `float`/`unfloat` edits safely. |
+| `StateStore.swift` | Atomic `0600` JSON persistence (`~/Library/Application Support/paperstrip/state.json`) written off `@MainActor` on a utility queue and flushed synchronously on shutdown. |
 | `IPCServer.swift` | `0600` POSIX `AF_UNIX` server (`~/Library/Caches/paperstrip/ipc.sock`). |
 
 ### `Sources/PaperStripCLI/`

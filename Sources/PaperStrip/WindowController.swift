@@ -7,6 +7,7 @@ import PaperStripCore
 final class WindowController {
     private var config: PaperStripConfig
     private let configWatcher: ConfigWatcher
+    private let stateStore: StateStore
     private let writer = AXWindowWriter()
     private let instantAnimator = InstantLayoutAnimator()
     private let springAnimator = DisplayLinkAnimator()
@@ -14,6 +15,9 @@ final class WindowController {
     private var ipcServer: IPCServer?
 
     private var stripState = StripState()
+    private var sessionMemory = StripSessionMemory()
+    private var pendingStartupSnapshot: PersistedStripSnapshot?
+    private var hasCompletedInitialSync: Bool = false
     private var liveWindows: [WindowID: LiveWindowRecord] = [:]
     private var lastPlacements: [WindowID: ColumnPlacement] = [:]
     private var floatingWindowIDs: Set<WindowID> = []
@@ -21,6 +25,7 @@ final class WindowController {
 
     private var syncDebounceWorkItem: DispatchWorkItem?
     private var settleCheckWorkItem: DispatchWorkItem?
+    private var statePersistWorkItem: DispatchWorkItem?
     private var trustPollTimer: Timer?
     private var suppressedExternalFocusUntil: Date = .distantPast
     private var lastAppliedFrames: [WindowID: Rect] = [:]
@@ -35,8 +40,9 @@ final class WindowController {
     private var isSyncInFlight: Bool = false
     private var pendingSyncReason: String?
 
-    init(configPath: String) {
+    init(configPath: String, statePath: String = PaperStripPaths.stateFilePath()) {
         self.config = PaperStripConfig()
+        self.stateStore = StateStore(statePath: statePath)
         var holder: WindowController?
         self.configWatcher = ConfigWatcher(configPath: configPath) { newConfig in
             holder?.applyConfig(newConfig)
@@ -65,6 +71,12 @@ final class WindowController {
     func start() {
         config = configWatcher.loadInitialOrDefault()
         configWatcher.startWatching()
+        pendingStartupSnapshot = stateStore.load()
+        if let snap = pendingStartupSnapshot {
+            Log.info(
+                "Loaded persisted strip state (\(snap.columns.count) columns, \(snap.departed.count) departed)"
+            )
+        }
 
         let trusted = AXBridge.isAccessibilityTrusted(prompt: true)
         if !trusted {
@@ -88,6 +100,8 @@ final class WindowController {
     func shutdown() {
         syncDebounceWorkItem?.cancel()
         settleCheckWorkItem?.cancel()
+        statePersistWorkItem?.cancel()
+        statePersistWorkItem = nil
         pendingFocusTargetID = nil
         trustPollTimer?.invalidate()
         trustPollTimer = nil
@@ -96,6 +110,7 @@ final class WindowController {
         hotkeyManager = nil
         configWatcher.stopWatching()
         ipcServer?.stop()
+        persistStateNow()
         writer.cancelAllAndDrain()
         _ = rescueAllWindows(synchronous: true)
         for (_, observer) in observersByPID {
@@ -224,6 +239,7 @@ final class WindowController {
             newPlacements[p.id] = p
         }
         lastPlacements = newPlacements
+        scheduleStatePersist()
 
         if animated && config.animation.enabled {
             pendingJobsInGeneration = 0
@@ -578,42 +594,94 @@ final class WindowController {
         allLive: [WindowID: LiveWindowRecord],
         activeFrontWindowID: WindowID?
     ) {
+        let previousLiveWindows = liveWindows
         liveWindows = allLive
         floatingWindowIDs = discoveredFloating
 
+        let now = Date().timeIntervalSince1970
         var topologyChanged = false
 
-        // Remove stale columns no longer present or now floating.
-        let existingIDs = stripState.columns.map(\.id)
-        for wid in existingIDs where discoveredTiled[wid] == nil {
-            if stripState.removeWindow(id: wid) {
-                topologyChanged = true
+        if let startupSnapshot = pendingStartupSnapshot, stripState.isEmpty {
+            pendingStartupSnapshot = nil
+            let discoveredIdentities = discoveredTiled.values.map { rec in
+                WindowIdentity(
+                    windowID: rec.metadata.windowID,
+                    bundleID: rec.metadata.bundleID,
+                    title: rec.metadata.title,
+                    initialWidth: rec.metadata.frame.width,
+                    frameX: rec.metadata.frame.x
+                )
             }
-            lastAppliedFrames.removeValue(forKey: wid)
-        }
-
-        // Insert newly discovered windows cleanly.
-        let wasEmpty = stripState.isEmpty
-        let newIDs = discoveredTiled.keys
-            .filter { stripState.index(of: $0) == nil }
-            .sorted { lhs, rhs in
-                let lx = discoveredTiled[lhs]?.metadata.frame.x ?? 0
-                let rx = discoveredTiled[rhs]?.metadata.frame.x ?? 0
-                return lx != rx ? lx < rx : lhs < rhs
-            }
-
-        for wid in newIDs {
-            guard let record = discoveredTiled[wid] else { continue }
-            topologyChanged = true
-            stripState.insertWindow(
-                id: wid,
-                initialWidth: record.metadata.frame.width,
+            stripState = sessionMemory.restoreOnStartup(
+                snapshot: startupSnapshot,
+                discovered: discoveredIdentities,
                 defaultWidthMode: config.layout.defaultWidth,
                 presets: config.layout.widthPresets,
-                insertAfterFocused: !wasEmpty,
-                focusNewWindow: (!wasEmpty && wid == activeFrontWindowID)
+                now: now
             )
+            topologyChanged = !stripState.isEmpty
+        } else {
+            // Capture neighbor anchors before mutating stripState so multi-window closures keep order.
+            let columnsBeforeRemoval = stripState.columns
+            let removedIDs = columnsBeforeRemoval.map(\.id).filter { discoveredTiled[$0] == nil }
+            if !removedIDs.isEmpty {
+                var prevMetaByID: [WindowID: (bundleID: String, title: String)] = [:]
+                prevMetaByID.reserveCapacity(removedIDs.count)
+                for wid in removedIDs {
+                    if let rec = previousLiveWindows[wid] {
+                        prevMetaByID[wid] = (rec.metadata.bundleID, rec.metadata.title)
+                    }
+                }
+                sessionMemory.recordRemovals(
+                    removedIDs: removedIDs,
+                    from: columnsBeforeRemoval,
+                    metadataByID: prevMetaByID,
+                    now: now
+                )
+                for wid in removedIDs {
+                    if stripState.removeWindow(id: wid) {
+                        topologyChanged = true
+                    }
+                    lastAppliedFrames.removeValue(forKey: wid)
+                }
+            }
+
+            // Reconcile newly discovered windows (restoring departed slots before normal insertion).
+            let wasEmpty = stripState.isEmpty
+            let newIdentities: [WindowIdentity] = discoveredTiled.values
+                .filter { stripState.index(of: $0.metadata.windowID) == nil }
+                .map { rec in
+                    WindowIdentity(
+                        windowID: rec.metadata.windowID,
+                        bundleID: rec.metadata.bundleID,
+                        title: rec.metadata.title,
+                        initialWidth: rec.metadata.frame.width,
+                        frameX: rec.metadata.frame.x
+                    )
+                }
+
+            if !newIdentities.isEmpty {
+                topologyChanged = true
+                var existingMetaByID: [WindowID: (bundleID: String, title: String)] = [:]
+                for col in stripState.columns {
+                    if let rec = liveWindows[col.id] ?? previousLiveWindows[col.id] {
+                        existingMetaByID[col.id] = (rec.metadata.bundleID, rec.metadata.title)
+                    }
+                }
+                sessionMemory.reconcileNewWindows(
+                    newIdentities,
+                    into: &stripState,
+                    existingMetadataByID: existingMetaByID,
+                    defaultWidthMode: config.layout.defaultWidth,
+                    presets: config.layout.widthPresets,
+                    activeFrontWindowID: activeFrontWindowID,
+                    wasEmpty: wasEmpty,
+                    now: now
+                )
+            }
         }
+
+        hasCompletedInitialSync = true
 
         // Synchronize external focus changes (Cmd+Tab, clicking a window, opening a new window).
         var focusChanged = false
@@ -627,6 +695,8 @@ final class WindowController {
             focusChanged = true
         }
 
+        scheduleStatePersist()
+
         let forceRelayout = (reason == "startup" || reason == "trust-granted" || reason == "config-reload" || reason == "display")
         guard topologyChanged || focusChanged || forceRelayout else {
             return
@@ -636,6 +706,39 @@ final class WindowController {
             let shouldAnimate = (reason != "startup" && reason != "trust-granted")
             relayout(usableFrame: display.usableFrame, animated: shouldAnimate)
         }
+    }
+
+    private func scheduleStatePersist(delay: TimeInterval = 0.4) {
+        guard hasCompletedInitialSync else { return }
+        statePersistWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let snapshot = self.capturePersistedSnapshot()
+            self.stateStore.saveAsync(snapshot)
+        }
+        statePersistWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func persistStateNow() {
+        guard hasCompletedInitialSync else { return }
+        statePersistWorkItem?.cancel()
+        statePersistWorkItem = nil
+        let snapshot = capturePersistedSnapshot()
+        stateStore.saveSync(snapshot)
+    }
+
+    private func capturePersistedSnapshot() -> PersistedStripSnapshot {
+        var metaByID: [WindowID: (bundleID: String, title: String)] = [:]
+        metaByID.reserveCapacity(liveWindows.count)
+        for (wid, rec) in liveWindows {
+            metaByID[wid] = (rec.metadata.bundleID, rec.metadata.title)
+        }
+        return sessionMemory.makeSnapshot(
+            state: stripState,
+            metadataByID: metaByID,
+            now: Date().timeIntervalSince1970
+        )
     }
 
     private func applyConfig(_ newConfig: PaperStripConfig) {

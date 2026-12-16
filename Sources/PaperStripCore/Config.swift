@@ -332,4 +332,19 @@ public enum PaperStripPaths {
         }
         return "/tmp/paperstrip-\(uid).sock"
     }
+
+    public static func stateFilePath(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> String {
+        if let explicit = environment["PAPERSTRIP_STATE"], !explicit.isEmpty {
+            return explicit
+        }
+        if let xdgState = environment["XDG_STATE_HOME"], !xdgState.isEmpty {
+            return ((xdgState as NSString).appendingPathComponent("paperstrip") as NSString)
+                .appendingPathComponent("state.json")
+        }
+        return (homeDirectory as NSString)
+            .appendingPathComponent("Library/Application Support/paperstrip/state.json")
+    }
 }

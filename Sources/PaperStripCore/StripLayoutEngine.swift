@@ -35,6 +35,16 @@ public struct StripColumn: Codable, Equatable, Sendable {
         self.knownMinWidth = knownMinWidth
         self.knownMaxWidth = knownMaxWidth
     }
+
+    public func rebound(to newID: WindowID) -> StripColumn {
+        StripColumn(
+            id: newID,
+            widthSpec: widthSpec,
+            previousWidthSpec: previousWidthSpec,
+            knownMinWidth: knownMinWidth,
+            knownMaxWidth: knownMaxWidth
+        )
+    }
 }
 
 public enum ColumnVisibility: String, Codable, Equatable, Sendable {
@@ -116,6 +126,28 @@ public struct StripState: Codable, Equatable, Sendable {
         if focusNewWindow || focusedID == nil {
             focusedID = id
         }
+    }
+
+    /// Inserts a pre-configured column (e.g. restored from persistence or departed memory)
+    /// at the specified index, clamped to `0...columns.count`.
+    @discardableResult
+    public mutating func insertColumn(
+        _ column: StripColumn,
+        at index: Int,
+        focus: Bool = false
+    ) -> Bool {
+        if self.index(of: column.id) != nil {
+            if focus {
+                focusedID = column.id
+            }
+            return false
+        }
+        let clamped = min(columns.count, max(0, index))
+        columns.insert(column, at: clamped)
+        if focus || focusedID == nil {
+            focusedID = column.id
+        }
+        return true
     }
 
     @discardableResult
