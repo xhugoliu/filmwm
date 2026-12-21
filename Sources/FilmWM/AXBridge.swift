@@ -24,6 +24,13 @@ struct LiveWindowRecord: Sendable {
     let element: AXElementBox
 }
 
+struct FrameWriteResult: Sendable {
+    let observedFrame: Rect?
+    /// `true` when size either matched already, `kAXSizeAttribute` succeeded without a transient AX error,
+    /// or the window explicitly reports `kAXSizeAttribute` as non-settable.
+    let sizeVerified: Bool
+}
+
 enum AXBridge {
     static func isAccessibilityTrusted(prompt: Bool) -> Bool {
         let key = "AXTrustedCheckOptionPrompt" as CFString
@@ -87,6 +94,14 @@ enum AXBridge {
         var cgSize = CGSize(width: size.width, height: size.height)
         guard let axVal = AXValueCreate(.cgSize, &cgSize) else { return false }
         return AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, axVal) == .success
+    }
+
+    static func isSizeSettable(of element: AXUIElement) -> Bool {
+        var settable = DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(element, kAXSizeAttribute as CFString, &settable) == .success else {
+            return true
+        }
+        return settable.boolValue
     }
 
     /// Disables `AXEnhancedUserInterface` on an app PID if currently enabled.
@@ -163,9 +178,18 @@ enum AXBridge {
         pid: pid_t,
         manageEnhancedUI: Bool = true
     ) -> Rect? {
+        applyFrameDetailed(target, to: element, pid: pid, manageEnhancedUI: manageEnhancedUI).observedFrame
+    }
+
+    static func applyFrameDetailed(
+        _ target: Rect,
+        to element: AXUIElement,
+        pid: pid_t,
+        manageEnhancedUI: Bool = true
+    ) -> FrameWriteResult {
         let current = readFrame(of: element)
         if let current, current.isApproximatelyEqual(to: target, tolerance: 1.0) {
-            return current
+            return FrameWriteResult(observedFrame: current, sizeVerified: true)
         }
 
         let wasEnhanced = manageEnhancedUI ? disableEnhancedUserInterface(for: pid) : false
@@ -179,9 +203,10 @@ enum AXBridge {
             target.width > $0.width + 1.0 || target.height > $0.height + 1.0
         } ?? true
 
+        var sizeWriteSucceeded = false
         if isExpanding {
             _ = setPosition(target.origin, of: element)
-            _ = setSize(target.size, of: element)
+            sizeWriteSucceeded = setSize(target.size, of: element)
             // Re-apply position once if WindowServer nudged origin while expanding.
             if let after = readFrame(of: element),
                abs(after.x - target.x) > 1.5 || abs(after.y - target.y) > 1.5
@@ -189,18 +214,57 @@ enum AXBridge {
                 _ = setPosition(target.origin, of: element)
             }
         } else {
-            _ = setSize(target.size, of: element)
+            sizeWriteSucceeded = setSize(target.size, of: element)
             _ = setPosition(target.origin, of: element)
             // Re-apply size once if moving off an edge unblocked a size clamp.
             if let after = readFrame(of: element),
                abs(after.width - target.width) > 2.0 || abs(after.height - target.height) > 2.0
             {
-                _ = setSize(target.size, of: element)
+                sizeWriteSucceeded = setSize(target.size, of: element) || sizeWriteSucceeded
                 _ = setPosition(target.origin, of: element)
             }
         }
 
-        return readFrame(of: element)
+        let sizeVerified = sizeWriteSucceeded || !isSizeSettable(of: element)
+        return FrameWriteResult(observedFrame: readFrame(of: element), sizeVerified: sizeVerified)
+    }
+
+    /// Probes whether a window can resize past a previously learned min/max width bound without
+    /// causing layout bounce on genuinely fixed-width windows (e.g. System Settings).
+    static func probeWidth(
+        _ targetWidth: Double,
+        within usableFrame: Rect,
+        to element: AXUIElement,
+        pid: pid_t
+    ) -> (before: Rect, after: Rect)? {
+        forceDisableEnhancedUserInterface(for: pid)
+        guard let before = readFrame(of: element) else { return nil }
+
+        let clampedWidth = max(120.0, min(usableFrame.width, targetWidth.rounded()))
+        var targetOrigin = before.origin
+        if clampedWidth > before.width {
+            let maxX = usableFrame.maxX - clampedWidth
+            targetOrigin.x = max(usableFrame.minX, min(before.x, maxX)).rounded()
+            if abs(targetOrigin.x - before.x) > 0.5 {
+                _ = setPosition(targetOrigin, of: element)
+            }
+        }
+
+        let sizeOK = setSize(Size(width: clampedWidth, height: before.height), of: element)
+        guard sizeOK || !isSizeSettable(of: element),
+              let after = readFrame(of: element)
+        else {
+            return nil
+        }
+
+        // Restore X cleanly if we nudged origin for an expand probe and the window stayed fixed.
+        if abs(after.width - before.width) <= 2.0, abs(targetOrigin.x - before.x) > 0.5 {
+            _ = setPosition(before.origin, of: element)
+            if let restored = readFrame(of: element) {
+                return (before, restored)
+            }
+        }
+        return (before, after)
     }
 
     static func focusedWindowID(for pid: pid_t) -> WindowID? {
@@ -278,9 +342,14 @@ enum AXBridge {
     }
 
     /// Reads primary display geometry in Quartz coordinates (respecting macOS menu bar & Dock).
+    /// Ignores tiny headless fallback framebuffers (e.g. 1x1 when an external monitor sleeps).
     @MainActor
     static func primaryDisplaySnapshot(layout: LayoutConfig) -> DisplaySnapshot? {
-        guard let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main else {
+        let validScreens = NSScreen.screens.filter { $0.frame.width >= 320 && $0.frame.height >= 240 }
+        guard let primary = validScreens.first(where: { $0.frame.origin == .zero })
+            ?? (NSScreen.main.flatMap { $0.frame.width >= 320 && $0.frame.height >= 240 ? $0 : nil })
+            ?? validScreens.first
+        else {
             return nil
         }
 
@@ -301,6 +370,9 @@ enum AXBridge {
             appKitFrame: appKitVisible,
             primaryScreenHeight: primaryHeight
         )
+        guard usableQuartz.width >= 320, usableQuartz.height >= 240 else {
+            return nil
+        }
 
         return DisplaySnapshot(
             name: primary.localizedName,

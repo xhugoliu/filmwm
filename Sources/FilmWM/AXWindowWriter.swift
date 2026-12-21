@@ -41,7 +41,7 @@ final class AXWindowWriter: @unchecked Sendable {
     private var scheduledPIDs: Set<pid_t> = []
     private var enhancedSuppressedPIDs: Set<pid_t> = []
 
-    var onJobCompleted: (@Sendable (UInt64, WindowID, Rect, Rect) -> Void)?
+    var onJobCompleted: (@Sendable (UInt64, WindowID, Rect, Rect?, Bool) -> Void)?
 
     /// Persistently disables `AXEnhancedUserInterface` for managed tiling PIDs so Chromium/Electron/AppKit
     /// apps never stall for 30-40ms on Frame 1 or double-animate AXPosition calls.
@@ -214,6 +214,39 @@ final class AXWindowWriter: @unchecked Sendable {
         }
     }
 
+    /// Runs a lightweight serialized width-constraint probe off `@MainActor` on the target PID's queue.
+    func probeWidth(
+        pid: pid_t,
+        element: AXElementBox,
+        targetWidth: Double,
+        usableFrame: Rect,
+        completion: @escaping @Sendable ((before: Rect, after: Rect)?) -> Void
+    ) {
+        lock.lock()
+        let queue: DispatchQueue
+        if let existing = queuesByPID[pid] {
+            queue = existing
+        } else {
+            queue = DispatchQueue(
+                label: "io.github.filmwm.axwriter.pid.\(pid)",
+                qos: .userInteractive
+            )
+            queuesByPID[pid] = queue
+        }
+        enhancedSuppressedPIDs.insert(pid)
+        lock.unlock()
+
+        queue.async {
+            let result = AXBridge.probeWidth(
+                targetWidth,
+                within: usableFrame,
+                to: element.element,
+                pid: pid
+            )
+            completion(result)
+        }
+    }
+
     func removePID(_ pid: pid_t) {
         lock.lock()
         pendingByWindow = pendingByWindow.filter { $0.value.pid != pid }
@@ -287,14 +320,19 @@ final class AXWindowWriter: @unchecked Sendable {
                     lock.lock()
                     let suppressed = enhancedSuppressedPIDs.contains(job.pid)
                     lock.unlock()
-                    if let observed = AXBridge.applyFrame(
+                    let result = AXBridge.applyFrameDetailed(
                         job.targetFrame,
                         to: job.element.element,
                         pid: job.pid,
                         manageEnhancedUI: !suppressed
-                    ) {
-                        onJobCompleted?(job.generation, job.windowID, job.targetFrame, observed)
-                    }
+                    )
+                    onJobCompleted?(
+                        job.generation,
+                        job.windowID,
+                        job.targetFrame,
+                        result.observedFrame,
+                        result.sizeVerified
+                    )
                 }
             }
         }

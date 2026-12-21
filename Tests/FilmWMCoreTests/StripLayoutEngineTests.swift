@@ -333,4 +333,103 @@ struct StripLayoutEngineTests {
         #expect(FrameInterpolator.lerp(from: a, to: b, progress: 1) == b)
         #expect(FrameInterpolator.lerp(from: a, to: b, progress: 0.5).x > 50)
     }
+
+    @Test("Constraint learning rejects parked, partially-offscreen, and narrow/headless displays")
+    func constraintLearningEligibilityGuards() {
+        let state = StripState(
+            columns: [
+                StripColumn(id: 1, widthSpec: .proportion(0.5)),    // parkedLeft
+                StripColumn(id: 2, widthSpec: .proportion(0.5)),    // visible, partially off left edge
+                StripColumn(id: 3, widthSpec: .proportion(0.5)),    // focused, centered on screen
+                StripColumn(id: 4, widthSpec: .proportion(0.5)),    // visible, partially off right edge
+                StripColumn(id: 5, widthSpec: .proportion(0.5)),    // parkedRight
+            ],
+            focusedID: 3
+        )
+        let placements = StripLayoutEngine.layout(state: state, usableFrame: usable, config: config)
+
+        #expect(StripLayoutEngine.canLearnWidthConstraint(placement: placements[0], usableFrame: usable) == false)
+        #expect(StripLayoutEngine.canLearnWidthConstraint(placement: placements[1], usableFrame: usable) == false)
+        #expect(StripLayoutEngine.canLearnWidthConstraint(placement: placements[2], usableFrame: usable) == true)
+        #expect(StripLayoutEngine.canLearnWidthConstraint(placement: placements[3], usableFrame: usable) == false)
+        #expect(StripLayoutEngine.canLearnWidthConstraint(placement: placements[4], usableFrame: usable) == false)
+
+        // Fully on-screen visible neighbor is eligible on a normal display.
+        let narrowState = StripState(
+            columns: [
+                StripColumn(id: 1, widthSpec: .appInitial(400)),
+                StripColumn(id: 2, widthSpec: .appInitial(600)),
+            ],
+            focusedID: 2
+        )
+        let narrowPlacements = StripLayoutEngine.layout(state: narrowState, usableFrame: usable, config: config)
+        #expect(StripLayoutEngine.canLearnWidthConstraint(placement: narrowPlacements[0], usableFrame: usable) == true)
+
+        // Portrait/headless narrow display (< 800px) must NEVER learn persistent width constraints.
+        let portraitDisplay = Rect(x: 0, y: 30, width: 540, height: 926)
+        let portraitPlacements = StripLayoutEngine.layout(state: narrowState, usableFrame: portraitDisplay, config: config)
+        #expect(StripLayoutEngine.canLearnWidthConstraint(placement: portraitPlacements[1], usableFrame: portraitDisplay) == false)
+    }
+
+    @Test("Constraint probe plans breakout tests for stale knownMaxWidth and knownMinWidth without disturbing normal windows")
+    func constraintProbePlanningAndBreakout() {
+        // Poisoned Antigravity-like column: fullWidth (2304) clamped by stale knownMaxWidth = 1119.
+        let poisonedMax = StripColumn(id: 3788, widthSpec: .fullWidth, knownMaxWidth: 1119)
+        let expandProbe = StripLayoutEngine.planConstraintProbe(for: poisonedMax, innerWidth: 2304, gap: 16)
+        #expect(expandProbe != nil)
+        #expect(expandProbe?.kind == .maxWidth)
+        #expect(expandProbe?.boundWidth == 1119)
+        #expect(expandProbe?.unconstrainedWidth == 2304)
+        #expect(expandProbe?.probeWidth == 1143)
+        #expect(expandProbe?.didBreakConstraint(observedWidth: 1143) == true)
+        #expect(expandProbe?.didBreakConstraint(observedWidth: 1119) == false)
+
+        // Doubly-locked Music-like column (min == max == 997, widthSpec = 0.5 -> 1144) probes maxWidth first.
+        let lockedMusic = StripColumn(id: 1715, widthSpec: .proportion(0.5), knownMinWidth: 997, knownMaxWidth: 997)
+        let musicProbe = StripLayoutEngine.planConstraintProbe(for: lockedMusic, innerWidth: 2304, gap: 16)
+        #expect(musicProbe?.kind == .maxWidth)
+        #expect(musicProbe?.probeWidth == 1021)
+        #expect(musicProbe?.didBreakConstraint(observedWidth: 1021) == true)
+
+        // Shrink clamp: proportion 0.38195 (874) clamped by knownMinWidth = 980.
+        let minClamped = StripColumn(id: 4194, widthSpec: .proportion(0.38195), knownMinWidth: 980)
+        let shrinkProbe = StripLayoutEngine.planConstraintProbe(for: minClamped, innerWidth: 2304, gap: 16)
+        #expect(shrinkProbe?.kind == .minWidth)
+        #expect(shrinkProbe?.boundWidth == 980)
+        #expect(shrinkProbe?.probeWidth == 959)
+        #expect(shrinkProbe?.didBreakConstraint(observedWidth: 959) == true)
+        #expect(shrinkProbe?.didBreakConstraint(observedWidth: 980) == false)
+
+        // Unclamped column produces no probe.
+        let normal = StripColumn(id: 1, widthSpec: .proportion(0.5), knownMinWidth: 960)
+        #expect(StripLayoutEngine.planConstraintProbe(for: normal, innerWidth: 2304, gap: 16) == nil)
+    }
+
+    @Test("Clearing and relaxing stale width constraints unlocks full width and never re-locks min == max")
+    func clearingAndRelaxingStaleConstraints() {
+        var state = StripState(
+            columns: [
+                StripColumn(id: 1, widthSpec: .fullWidth, knownMinWidth: 997, knownMaxWidth: 997),
+                StripColumn(id: 2, widthSpec: .proportion(0.61804), knownMinWidth: 626, knownMaxWidth: 1099),
+            ],
+            focusedID: 1
+        )
+
+        // Clearing knownMaxWidth leaves legitimate knownMinWidth intact and unlocks fullWidth.
+        #expect(state.clearMaxWidthConstraint(for: 1) == true)
+        #expect(state.columns[0].knownMaxWidth == nil)
+        #expect(state.columns[0].knownMinWidth == 997)
+        #expect(StripLayoutEngine.resolveWidth(for: state.columns[0], innerWidth: 2304, gap: 16) == 2304)
+
+        // Observing a window wider than an outdated knownMaxWidth clears knownMaxWidth instead of locking min == max.
+        #expect(state.recordSettledWidth(id: 2, observedWidth: 1300, requestedWidth: 1144) == true)
+        #expect(state.columns[1].knownMinWidth == 1300)
+        #expect(state.columns[1].knownMaxWidth == nil)
+
+        // Display geometry change clears all learned constraints cleanly.
+        #expect(state.clearAllWidthConstraints() == true)
+        #expect(state.columns[0].knownMinWidth == nil)
+        #expect(state.columns[1].knownMinWidth == nil)
+        #expect(state.clearAllWidthConstraints() == false)
+    }
 }

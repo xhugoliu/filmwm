@@ -54,6 +54,47 @@ public enum ColumnVisibility: String, Codable, Equatable, Sendable {
     case parkedRight
 }
 
+public enum WidthConstraintBoundKind: String, Codable, Equatable, Sendable {
+    case maxWidth
+    case minWidth
+}
+
+public struct WidthConstraintProbe: Equatable, Sendable {
+    public let windowID: WindowID
+    public let kind: WidthConstraintBoundKind
+    public let boundWidth: Double
+    public let unconstrainedWidth: Double
+    public let probeWidth: Double
+
+    public init(
+        windowID: WindowID,
+        kind: WidthConstraintBoundKind,
+        boundWidth: Double,
+        unconstrainedWidth: Double,
+        probeWidth: Double
+    ) {
+        self.windowID = windowID
+        self.kind = kind
+        self.boundWidth = boundWidth
+        self.unconstrainedWidth = unconstrainedWidth
+        self.probeWidth = probeWidth
+    }
+
+    public var verificationKey: String {
+        "\(windowID):\(kind.rawValue):\(Int(boundWidth.rounded()))"
+    }
+
+    /// Returns `true` when `observedWidth` proves the window resized beyond the learned bound.
+    public func didBreakConstraint(observedWidth: Double, tolerance: Double = 6.0) -> Bool {
+        switch kind {
+        case .maxWidth:
+            return observedWidth > boundWidth + tolerance
+        case .minWidth:
+            return observedWidth < boundWidth - tolerance
+        }
+    }
+}
+
 public struct ColumnPlacement: Codable, Equatable, Sendable {
     public let id: WindowID
     public let columnIndex: Int
@@ -299,6 +340,36 @@ public struct StripState: Codable, Equatable, Sendable {
         return columns[idx].widthSpec
     }
 
+    /// Clears any learned upper width bound for the given column.
+    @discardableResult
+    public mutating func clearMaxWidthConstraint(for id: WindowID) -> Bool {
+        guard let idx = index(of: id), columns[idx].knownMaxWidth != nil else { return false }
+        columns[idx].knownMaxWidth = nil
+        return true
+    }
+
+    /// Clears any learned lower width bound for the given column.
+    @discardableResult
+    public mutating func clearMinWidthConstraint(for id: WindowID) -> Bool {
+        guard let idx = index(of: id), columns[idx].knownMinWidth != nil else { return false }
+        columns[idx].knownMinWidth = nil
+        return true
+    }
+
+    /// Clears all learned min/max width bounds across the strip (e.g. after a display geometry change).
+    @discardableResult
+    public mutating func clearAllWidthConstraints() -> Bool {
+        var changed = false
+        for idx in columns.indices {
+            if columns[idx].knownMinWidth != nil || columns[idx].knownMaxWidth != nil {
+                columns[idx].knownMinWidth = nil
+                columns[idx].knownMaxWidth = nil
+                changed = true
+            }
+        }
+        return changed
+    }
+
     /// Learns settled min/max width bounds when macOS clamps a window (such as System Settings
     /// fixed at 740px or Music minimum 980px), keeping adjacent gaps exact without empty voids or overlaps.
     @discardableResult
@@ -313,24 +384,30 @@ public struct StripState: Codable, Equatable, Sendable {
 
         if roundedObserved < requestedWidth - tolerance {
             // Window refused to grow as wide as requested -> upper/fixed width limit.
-            if let existing = columns[idx].knownMaxWidth, abs(existing - roundedObserved) <= 1.0 {
-                return false
+            var changed = false
+            if columns[idx].knownMaxWidth.map({ abs($0 - roundedObserved) > 1.0 }) ?? true {
+                columns[idx].knownMaxWidth = roundedObserved
+                changed = true
             }
-            columns[idx].knownMaxWidth = roundedObserved
-            if let existingMin = columns[idx].knownMinWidth, existingMin > roundedObserved {
-                columns[idx].knownMinWidth = roundedObserved
+            // If it shrank below an outdated lower bound, clear the stale min bound rather than locking min == max.
+            if let existingMin = columns[idx].knownMinWidth, existingMin > roundedObserved + tolerance {
+                columns[idx].knownMinWidth = nil
+                changed = true
             }
-            return true
+            return changed
         } else if roundedObserved > requestedWidth + tolerance {
             // Window refused to shrink as narrow as requested -> lower/minimum width limit.
-            if let existing = columns[idx].knownMinWidth, abs(existing - roundedObserved) <= 1.0 {
-                return false
+            var changed = false
+            if columns[idx].knownMinWidth.map({ abs($0 - roundedObserved) > 1.0 }) ?? true {
+                columns[idx].knownMinWidth = roundedObserved
+                changed = true
             }
-            columns[idx].knownMinWidth = roundedObserved
-            if let existingMax = columns[idx].knownMaxWidth, existingMax < roundedObserved {
-                columns[idx].knownMaxWidth = roundedObserved
+            // If it grew past an outdated upper bound, clear the stale max bound rather than re-locking it.
+            if let existingMax = columns[idx].knownMaxWidth, existingMax < roundedObserved - tolerance {
+                columns[idx].knownMaxWidth = nil
+                changed = true
             }
-            return true
+            return changed
         } else {
             // Window honored requestedWidth; relax outdated constraints if it moved beyond them.
             var changed = false
@@ -349,17 +426,86 @@ public struct StripState: Codable, Equatable, Sendable {
 
 /// Pure geometric layout solver for FilmWM.
 public enum StripLayoutEngine {
-    /// Computes concrete pixel width for a column.
+    /// Minimum usable display width required before learning persistent window min/max width bounds.
+    /// Prevents tiny headless fallback or narrow remote/mirroring displays from poisoning constraints.
+    public static let minimumConstraintLearningDisplayWidth: Double = 800
+
+    /// Returns `true` only when a placement is safely on-screen inside a normal display,
+    /// avoiding offscreen/edge WindowServer clamping from poisoning learned width constraints.
+    public static func canLearnWidthConstraint(
+        placement: ColumnPlacement,
+        usableFrame: Rect
+    ) -> Bool {
+        guard usableFrame.width >= minimumConstraintLearningDisplayWidth else { return false }
+        switch placement.visibility {
+        case .parkedLeft, .parkedRight:
+            return false
+        case .focused:
+            return true
+        case .visible:
+            return placement.targetFrame.minX >= usableFrame.minX - 1.0
+                && placement.targetFrame.maxX <= usableFrame.maxX + 1.0
+        }
+    }
+
+    /// Plans a small non-disruptive width probe when a learned `knownMaxWidth` or `knownMinWidth`
+    /// is actively clamping a column's desired `widthSpec`.
+    public static func planConstraintProbe(
+        for column: StripColumn,
+        innerWidth: Double,
+        gap: Double,
+        tolerance: Double = 6.0
+    ) -> WidthConstraintProbe? {
+        let unconstrained = resolveUnconstrainedWidth(for: column, innerWidth: innerWidth, gap: gap)
+        let resolved = resolveWidth(for: column, innerWidth: innerWidth, gap: gap)
+
+        if let maxW = column.knownMaxWidth,
+           unconstrained > maxW + tolerance,
+           resolved < unconstrained - tolerance
+        {
+            let effectiveBound = max(maxW, resolved)
+            let delta = max(0, unconstrained - effectiveBound)
+            let step = max(12.0, min(24.0, delta * 0.20))
+            let probeWidth = min(unconstrained, effectiveBound + step).rounded()
+            return WidthConstraintProbe(
+                windowID: column.id,
+                kind: .maxWidth,
+                boundWidth: effectiveBound,
+                unconstrainedWidth: unconstrained,
+                probeWidth: probeWidth
+            )
+        }
+
+        if let minW = column.knownMinWidth,
+           unconstrained < minW - tolerance,
+           resolved > unconstrained + tolerance
+        {
+            let effectiveBound = min(minW, resolved)
+            let delta = max(0, effectiveBound - unconstrained)
+            let step = max(12.0, min(24.0, delta * 0.20))
+            let probeWidth = max(unconstrained, max(120.0, effectiveBound - step)).rounded()
+            return WidthConstraintProbe(
+                windowID: column.id,
+                kind: .minWidth,
+                boundWidth: effectiveBound,
+                unconstrainedWidth: unconstrained,
+                probeWidth: probeWidth
+            )
+        }
+
+        return nil
+    }
+    /// Computes the column's desired width from its `widthSpec` before applying learned min/max bounds.
     /// Proportions scale against `(innerWidth - gap)` so complementary ratios like
     /// `0.5 + 0.5` or `0.38195 + 0.61804` plus one `gap` fill `innerWidth` seamlessly.
-    public static func resolveWidth(
+    public static func resolveUnconstrainedWidth(
         for column: StripColumn,
         innerWidth: Double,
         gap: Double
     ) -> Double {
         let clampedInner = max(120, innerWidth)
 
-        var desired: Double
+        let desired: Double
         switch column.widthSpec {
         case .fullWidth:
             desired = clampedInner.rounded()
@@ -374,6 +520,18 @@ public enum StripLayoutEngine {
                 desired = min(clampedInner, max(120, (base * clampedRatio).rounded()))
             }
         }
+
+        return min(clampedInner, max(120, desired)).rounded()
+    }
+
+    /// Computes concrete pixel width for a column, respecting learned min/max width bounds.
+    public static func resolveWidth(
+        for column: StripColumn,
+        innerWidth: Double,
+        gap: Double
+    ) -> Double {
+        let clampedInner = max(120, innerWidth)
+        var desired = resolveUnconstrainedWidth(for: column, innerWidth: innerWidth, gap: gap)
 
         if let maxW = column.knownMaxWidth {
             desired = min(desired, maxW.rounded())

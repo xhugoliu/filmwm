@@ -97,13 +97,15 @@ This document records every non-obvious macOS Accessibility (`AXUIElement`), Ele
 
 ## 9. Fixed-Width & Minimum-Width macOS Windows (System Settings, Music)
 
-- **Symptom**: Fixed-width windows (`System Settings` locked at `740px`) leave massive empty gaps when allocated a `50%` (`1144px`) or `100%` (`2304px`) slot; min-width windows (`Music` ≥ `980px`) overlap neighbors when given `38.2%` (`874px`).
+- **Symptom**: Fixed-width windows (`System Settings` locked at `740px`) leave massive empty gaps when allocated a `50%` (`1144px`) or `100%` (`2304px`) slot; min-width windows (`Music` ≥ `980px`) overlap neighbors when given `38.2%` (`874px`). Conversely, if a transient frame (display sleep/wake, narrow virtual display, unissued write on parked/manually-resized window, or unfinished animation batch) gets mislearned as `knownMaxWidth`, `Ctrl+Opt+F` and wider `Ctrl+Opt+R` presets become permanently deadlocked because `resolveWidth` clamps every future request to `<= knownMaxWidth`.
 - **Measured Root Cause**:
   - macOS reports `AXSize` as `settable = true` on `System Settings` (because height is resizable) and returns `kAXErrorAttributeUnsupported` (`-25205`) for `AXMinSize` / `AXMaxSize`.
+  - During display sleep/reconfiguration (e.g. headless Mac mini fallback `1×1` or portrait remote virtual displays like `540×956`), or when `scheduleSettledConstraintCheck` runs before a slow PID's final `applyFrame` completes (or on a window skipped by `StripAnimationEngine.lastEmittedScreen`), `jobObservedWidths[wid]` is `nil` or transient, falsely poisoning `knownMaxWidth`/`knownMinWidth`.
 - **Required Invariant**:
   - Preserve initial app widths by default (`default_width = "app"`).
-  - Learn `knownMaxWidth` (refused to grow) and `knownMinWidth` (refused to shrink) only after an animation has settled and live width stopped moving (`abs(actual.width - jobObserved) <= 2.5`), then re-align neighbors once without looping.
+  - Learn `knownMaxWidth` (refused to grow) and `knownMinWidth` (refused to shrink) **only** when: (a) all final-frame AX writes in the generation completed (`pendingJobsInGeneration == 0`), (b) the window completed a size-verified `applyFrameDetailed` write (`writeObserved != nil` and `sizeVerified == true`), (c) live width stopped moving (`abs(actual.width - writeObserved) <= 2.5`), (d) the placement is safely on-screen (`StripLayoutEngine.canLearnWidthConstraint` — never parked/partially-offscreen or narrow displays `< 800px`), and (e) not during a display wake/reconfig relayout.
   - Keep learned bounds across `Ctrl+Opt+R/F` presses so fixed-width windows never reopen huge gaps; step `cycleFocusedWidth` by preset index so min-width clamps never break cycling order.
+  - Break any stale/poisoned bound automatically via a lightweight off-main-thread `AXWindowWriter.probeWidth` nudge (`12–24px`) whenever an explicit `Ctrl+Opt+R`/`F` request is clamped or an unverified persisted constraint clamps the focused window (zero flicker on genuinely fixed windows like System Settings), and clear learned constraints on display size changes.
 
 ---
 

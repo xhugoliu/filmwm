@@ -35,6 +35,9 @@ final class WindowController {
     private var currentGenerationAllowsVerification: Bool = false
     private var currentGenerationUsableFrame: Rect?
     private var pendingFocusTargetID: WindowID?
+    private var verifiedConstraintKeys: Set<String> = []
+    private var pendingPostSettleProbeID: WindowID?
+    private var lastKnownDisplaySize: Size?
 
     private let syncQueue = DispatchQueue(label: "io.github.filmwm.sync", qos: .userInitiated)
     private var isSyncInFlight: Bool = false
@@ -49,13 +52,14 @@ final class WindowController {
         }
         holder = self
 
-        self.writer.onJobCompleted = { [weak self] generation, windowID, requested, observed in
+        self.writer.onJobCompleted = { [weak self] generation, windowID, requested, observed, sizeVerified in
             Task { @MainActor [weak self] in
                 self?.handleJobCompleted(
                     generation: generation,
                     windowID: windowID,
                     requested: requested,
-                    observed: observed
+                    observed: observed,
+                    sizeVerified: sizeVerified
                 )
             }
         }
@@ -103,6 +107,7 @@ final class WindowController {
         statePersistWorkItem?.cancel()
         statePersistWorkItem = nil
         pendingFocusTargetID = nil
+        pendingPostSettleProbeID = nil
         trustPollTimer?.invalidate()
         trustPollTimer = nil
         springAnimator.stop()
@@ -149,8 +154,8 @@ final class WindowController {
             return
         }
 
-        let display = AXBridge.primaryDisplaySnapshot(layout: config.layout)
-        let usableFrame = display?.usableFrame ?? Rect(x: 0, y: 30, width: 1920, height: 1050)
+        guard let display = AXBridge.primaryDisplaySnapshot(layout: config.layout) else { return }
+        let usableFrame = display.usableFrame
         let innerWidth = usableFrame.inset(
             top: config.layout.outerTop,
             bottom: config.layout.outerBottom,
@@ -181,10 +186,51 @@ final class WindowController {
                 innerWidth: innerWidth,
                 gap: config.layout.gap
             ) != nil else { return }
-            relayout(usableFrame: usableFrame)
+            relayoutAfterExplicitWidthChange(usableFrame: usableFrame)
 
         case .toggleFullWidth:
             guard stripState.toggleFocusedFullWidth() != nil else { return }
+            relayoutAfterExplicitWidthChange(usableFrame: usableFrame)
+        }
+    }
+
+    private func relayoutAfterExplicitWidthChange(usableFrame: Rect) {
+        guard let focusedID = stripState.focusedID,
+              let col = stripState.columns.first(where: { $0.id == focusedID })
+        else {
+            relayout(usableFrame: usableFrame)
+            return
+        }
+
+        let innerWidth = usableFrame.inset(
+            top: config.layout.outerTop,
+            bottom: config.layout.outerBottom,
+            left: config.layout.outerLeft,
+            right: config.layout.outerRight
+        ).width
+
+        guard let probe = StripLayoutEngine.planConstraintProbe(
+            for: col,
+            innerWidth: innerWidth,
+            gap: config.layout.gap
+        ) else {
+            pendingPostSettleProbeID = nil
+            relayout(usableFrame: usableFrame)
+            return
+        }
+
+        let currentWidth = lastAppliedFrames[focusedID]?.width
+            ?? liveWindows[focusedID]?.metadata.frame.width
+            ?? probe.boundWidth
+        let shouldProbeImmediately = !config.animation.enabled
+            || abs(currentWidth - probe.boundWidth) <= 40.0
+
+        if shouldProbeImmediately {
+            pendingPostSettleProbeID = nil
+            runConstraintProbe(probe, usableFrame: usableFrame, alwaysRelayoutAfter: true)
+        } else {
+            // Animate smoothly to the current learned bound first, then probe past it once settled.
+            pendingPostSettleProbeID = focusedID
             relayout(usableFrame: usableFrame)
         }
     }
@@ -320,6 +366,9 @@ final class WindowController {
             guard let record = liveWindows[u.windowID] else { continue }
             let prev = lastAppliedFrames[u.windowID]
             lastAppliedFrames[u.windowID] = u.frame
+            if u.isFinal {
+                pendingJobsInGeneration += 1
+            }
             jobs.append(
                 AXWindowWriter.WriteJob(
                     generation: generation,
@@ -352,7 +401,19 @@ final class WindowController {
             }
         }
 
-        if currentGenerationAllowsVerification, let usable = currentGenerationUsableFrame {
+        // Wait until all final-frame AX writes finish before probing or verifying constraints.
+        guard pendingJobsInGeneration == 0 else { return }
+
+        if let usable = currentGenerationUsableFrame,
+           maybeProbeFocusedConstraint(usableFrame: usable)
+        {
+            return
+        }
+
+        if currentGenerationAllowsVerification,
+           !jobObservedWidths.isEmpty,
+           let usable = currentGenerationUsableFrame
+        {
             scheduleSettledConstraintCheck(for: generation, usableFrame: usable, delay: 0.18)
         }
     }
@@ -361,28 +422,141 @@ final class WindowController {
         generation: UInt64,
         windowID: WindowID,
         requested: Rect,
-        observed: Rect
+        observed: Rect?,
+        sizeVerified: Bool
     ) {
         // Ignore stale completions from superseded rapid keypresses.
         guard generation == layoutGeneration else { return }
-        lastAppliedFrames[windowID] = observed
-        jobObservedWidths[windowID] = observed.width
+        if let observed {
+            lastAppliedFrames[windowID] = observed
+            if sizeVerified {
+                jobObservedWidths[windowID] = observed.width
+            }
+        }
 
         if pendingJobsInGeneration > 0 {
             pendingJobsInGeneration -= 1
         }
         if pendingJobsInGeneration == 0,
            !springAnimator.isAnimating,
-           currentGenerationAllowsVerification,
            let usable = currentGenerationUsableFrame
         {
-            scheduleSettledConstraintCheck(for: generation, usableFrame: usable, delay: 0.16)
+            if maybeProbeFocusedConstraint(usableFrame: usable) {
+                return
+            }
+            if currentGenerationAllowsVerification, !jobObservedWidths.isEmpty {
+                scheduleSettledConstraintCheck(for: generation, usableFrame: usable, delay: 0.16)
+            }
+        }
+    }
+
+    private func maybeProbeFocusedConstraint(usableFrame: Rect) -> Bool {
+        guard usableFrame.width >= StripLayoutEngine.minimumConstraintLearningDisplayWidth,
+              let focusedID = stripState.focusedID,
+              let col = stripState.columns.first(where: { $0.id == focusedID })
+        else {
+            pendingPostSettleProbeID = nil
+            return false
+        }
+
+        let forceProbe = (pendingPostSettleProbeID == focusedID)
+        pendingPostSettleProbeID = nil
+
+        let innerWidth = usableFrame.inset(
+            top: config.layout.outerTop,
+            bottom: config.layout.outerBottom,
+            left: config.layout.outerLeft,
+            right: config.layout.outerRight
+        ).width
+
+        guard let probe = StripLayoutEngine.planConstraintProbe(
+            for: col,
+            innerWidth: innerWidth,
+            gap: config.layout.gap
+        ) else {
+            return false
+        }
+
+        guard forceProbe || !verifiedConstraintKeys.contains(probe.verificationKey) else {
+            return false
+        }
+
+        runConstraintProbe(probe, usableFrame: usableFrame, alwaysRelayoutAfter: false)
+        return true
+    }
+
+    private func runConstraintProbe(
+        _ probe: WidthConstraintProbe,
+        usableFrame: Rect,
+        alwaysRelayoutAfter: Bool
+    ) {
+        guard let record = liveWindows[probe.windowID] else {
+            if alwaysRelayoutAfter {
+                relayout(usableFrame: usableFrame)
+            }
+            return
+        }
+
+        layoutGeneration &+= 1
+        let probeGen = layoutGeneration
+        settleCheckWorkItem?.cancel()
+
+        writer.probeWidth(
+            pid: record.metadata.pid,
+            element: record.element,
+            targetWidth: probe.probeWidth,
+            usableFrame: usableFrame
+        ) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self, self.layoutGeneration == probeGen else { return }
+
+                var constraintCleared = false
+                if let result {
+                    self.lastAppliedFrames[probe.windowID] = result.after
+                    if probe.didBreakConstraint(observedWidth: result.after.width) {
+                        switch probe.kind {
+                        case .maxWidth:
+                            constraintCleared = self.stripState.clearMaxWidthConstraint(for: probe.windowID)
+                        case .minWidth:
+                            constraintCleared = self.stripState.clearMinWidthConstraint(for: probe.windowID)
+                        }
+                        self.verifiedConstraintKeys.remove(probe.verificationKey)
+                        Log.info(
+                            "Cleared stale \(probe.kind.rawValue) (\(Int(probe.boundWidth))px) for wid=\(probe.windowID); observed \(Int(result.after.width))px"
+                        )
+                    } else {
+                        self.verifiedConstraintKeys.insert(probe.verificationKey)
+                    }
+                }
+
+                if constraintCleared || alwaysRelayoutAfter {
+                    self.relayout(usableFrame: usableFrame)
+                }
+            }
+        }
+    }
+
+    private func markConstraintsVerified(for windowID: WindowID) {
+        guard let col = stripState.columns.first(where: { $0.id == windowID }) else { return }
+        if let maxW = col.knownMaxWidth {
+            verifiedConstraintKeys.insert("\(windowID):\(WidthConstraintBoundKind.maxWidth.rawValue):\(Int(maxW.rounded()))")
+        }
+        if let minW = col.knownMinWidth {
+            verifiedConstraintKeys.insert("\(windowID):\(WidthConstraintBoundKind.minWidth.rawValue):\(Int(minW.rounded()))")
+        }
+    }
+
+    private func pruneVerifiedConstraints(for windowID: WindowID) {
+        let prefix = "\(windowID):"
+        verifiedConstraintKeys = verifiedConstraintKeys.filter { !$0.hasPrefix(prefix) }
+        if pendingPostSettleProbeID == windowID {
+            pendingPostSettleProbeID = nil
         }
     }
 
     /// Runs once after a layout generation has completely finished and settled to detect genuine
     /// fixed-width or min-width constrained windows (e.g. macOS System Settings or Music)
-    /// without blocking the main thread or reacting to transient mid-resize frames.
+    /// without blocking the main thread or reacting to transient mid-resize/unwritten frames.
     private func scheduleSettledConstraintCheck(
         for generation: UInt64,
         usableFrame: Rect,
@@ -392,17 +566,22 @@ final class WindowController {
         let item = DispatchWorkItem { [weak self] in
             guard let self,
                   self.layoutGeneration == generation,
+                  self.pendingJobsInGeneration == 0,
                   !self.springAnimator.isAnimating
             else { return }
 
-            let candidates: [(WindowID, AXElementBox, Double, Double?)] = self.lastPlacements.compactMap { wid, placement in
-                guard let record = self.liveWindows[wid] else { return nil }
-                return (wid, record.element, placement.targetFrame.width, self.jobObservedWidths[wid])
+            // Strictly verify only windows that completed a size-verified final AX write on screen.
+            let candidates: [(WindowID, AXElementBox, Double, Double)] = self.lastPlacements.compactMap { wid, placement in
+                guard let record = self.liveWindows[wid],
+                      let writeObserved = self.jobObservedWidths[wid],
+                      StripLayoutEngine.canLearnWidthConstraint(placement: placement, usableFrame: usableFrame)
+                else { return nil }
+                return (wid, record.element, placement.targetFrame.width, writeObserved)
             }
             guard !candidates.isEmpty else { return }
 
             self.syncQueue.async { [weak self] in
-                var observations: [(WindowID, Rect, Double, Double?)] = []
+                var observations: [(WindowID, Rect, Double, Double)] = []
                 observations.reserveCapacity(candidates.count)
                 for (wid, box, reqW, writeObs) in candidates {
                     if let actual = AXBridge.readFrame(of: box.element) {
@@ -412,12 +591,13 @@ final class WindowController {
                 Task { @MainActor [weak self] in
                     guard let self,
                           self.layoutGeneration == generation,
+                          self.pendingJobsInGeneration == 0,
                           !self.springAnimator.isAnimating
                     else { return }
                     var anyConstraintUpdated = false
                     for (wid, actual, requestedWidth, writeObserved) in observations {
                         self.lastAppliedFrames[wid] = actual
-                        if let writeObserved, abs(actual.width - writeObserved) > 2.5 {
+                        if abs(actual.width - writeObserved) > 2.5 {
                             continue
                         }
                         if self.stripState.recordSettledWidth(
@@ -427,6 +607,7 @@ final class WindowController {
                             tolerance: 6.0
                         ) {
                             anyConstraintUpdated = true
+                            self.markConstraintsVerified(for: wid)
                         }
                     }
                     if anyConstraintUpdated {
@@ -643,6 +824,7 @@ final class WindowController {
                         topologyChanged = true
                     }
                     lastAppliedFrames.removeValue(forKey: wid)
+                    pruneVerifiedConstraints(for: wid)
                 }
             }
 
@@ -683,6 +865,22 @@ final class WindowController {
 
         hasCompletedInitialSync = true
 
+        // Relax obviously outdated bounds if a live window is already observed beyond them (e.g. user manual resize).
+        var constraintsRelaxed = false
+        for col in stripState.columns {
+            guard let liveWidth = allLive[col.id]?.metadata.frame.width else { continue }
+            if let maxW = col.knownMaxWidth, liveWidth > maxW + 6.0 {
+                if stripState.clearMaxWidthConstraint(for: col.id) {
+                    constraintsRelaxed = true
+                }
+            }
+            if let minW = col.knownMinWidth, liveWidth >= 120, liveWidth < minW - 6.0 {
+                if stripState.clearMinWidthConstraint(for: col.id) {
+                    constraintsRelaxed = true
+                }
+            }
+        }
+
         // Synchronize external focus changes (Cmd+Tab, clicking a window, opening a new window).
         var focusChanged = false
         if Date() >= suppressedExternalFocusUntil,
@@ -697,14 +895,40 @@ final class WindowController {
 
         scheduleStatePersist()
 
+        let display = AXBridge.primaryDisplaySnapshot(layout: config.layout)
+        var displaySizeChanged = false
+        if let display {
+            let newSize = display.usableFrame.size
+            if let prevSize = lastKnownDisplaySize {
+                displaySizeChanged = abs(prevSize.width - newSize.width) > 2.0
+                    || abs(prevSize.height - newSize.height) > 2.0
+            }
+            lastKnownDisplaySize = newSize
+            if displaySizeChanged {
+                if stripState.clearAllWidthConstraints() {
+                    Log.info(
+                        "Cleared learned width constraints after display size change to \(Int(newSize.width))x\(Int(newSize.height))"
+                    )
+                }
+                verifiedConstraintKeys.removeAll()
+                pendingPostSettleProbeID = nil
+            }
+        }
+
         let forceRelayout = (reason == "startup" || reason == "trust-granted" || reason == "config-reload" || reason == "display")
-        guard topologyChanged || focusChanged || forceRelayout else {
+        guard topologyChanged || focusChanged || constraintsRelaxed || displaySizeChanged || forceRelayout else {
             return
         }
 
-        if let display = AXBridge.primaryDisplaySnapshot(layout: config.layout) {
-            let shouldAnimate = (reason != "startup" && reason != "trust-granted")
-            relayout(usableFrame: display.usableFrame, animated: shouldAnimate)
+        if let display {
+            let shouldAnimate = (reason != "startup" && reason != "trust-granted" && reason != "display" && !displaySizeChanged)
+            let allowVerification = reason != "display"
+                && display.usableFrame.width >= StripLayoutEngine.minimumConstraintLearningDisplayWidth
+            relayout(
+                usableFrame: display.usableFrame,
+                animated: shouldAnimate,
+                allowConstraintVerification: allowVerification
+            )
         }
     }
 
