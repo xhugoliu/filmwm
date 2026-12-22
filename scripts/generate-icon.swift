@@ -56,6 +56,65 @@ func roundedRectPath(_ rect: CGRect, radius: CGFloat) -> CGPath {
     CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
 }
 
+/// Filmstrip silhouette with straight top/bottom rails and clean geometric serrated left/right edges.
+func serratedFilmstripPath(
+    in rect: CGRect,
+    notches: Int = 7,
+    depth: CGFloat = 26,
+    tipRadius: CGFloat = 7,
+    cornerRadius: CGFloat = 10
+) -> CGPath {
+    let minX = rect.minX
+    let maxX = rect.maxX
+    let minY = rect.minY
+    let maxY = rect.maxY
+    let step = rect.height / CGFloat(notches)
+
+    // Build ordered polygon vertices clockwise starting from top-left (Y-up coordinate space).
+    var pts: [(CGPoint, CGFloat)] = []
+
+    // Top edge: top-left -> top-right
+    pts.append((CGPoint(x: minX, y: maxY), cornerRadius))
+    pts.append((CGPoint(x: maxX, y: maxY), cornerRadius))
+
+    // Right serrated edge: top -> bottom
+    for i in 0..<notches {
+        let valleyY = maxY - (CGFloat(i) + 0.5) * step
+        pts.append((CGPoint(x: maxX - depth, y: valleyY), tipRadius))
+        if i < notches - 1 {
+            let peakY = maxY - CGFloat(i + 1) * step
+            pts.append((CGPoint(x: maxX, y: peakY), tipRadius))
+        }
+    }
+
+    // Bottom edge: bottom-right -> bottom-left
+    pts.append((CGPoint(x: maxX, y: minY), cornerRadius))
+    pts.append((CGPoint(x: minX, y: minY), cornerRadius))
+
+    // Left serrated edge: bottom -> top
+    for i in 0..<notches {
+        let valleyY = minY + (CGFloat(i) + 0.5) * step
+        pts.append((CGPoint(x: minX + depth, y: valleyY), tipRadius))
+        if i < notches - 1 {
+            let peakY = minY + CGFloat(i + 1) * step
+            pts.append((CGPoint(x: minX, y: peakY), tipRadius))
+        }
+    }
+
+    let path = CGMutablePath()
+    let count = pts.count
+    // Start at midpoint of the top edge so every vertex gets cleanly filleted via addArc.
+    let startMid = CGPoint(x: (pts[0].0.x + pts[1].0.x) / 2.0, y: (pts[0].0.y + pts[1].0.y) / 2.0)
+    path.move(to: startMid)
+    for idx in 1...count {
+        let curr = pts[idx % count]
+        let next = pts[(idx + 1) % count]
+        path.addArc(tangent1End: curr.0, tangent2End: next.0, radius: curr.1)
+    }
+    path.closeSubpath()
+    return path
+}
+
 func fillLinearGradient(in ctx: CGContext, rect: CGRect, top: CGColor, bottom: CGColor) {
     let cs = CGColorSpace(name: CGColorSpace.sRGB)!
     let grad = CGGradient(colorsSpace: cs, colors: [top, bottom] as CFArray, locations: [0.0, 1.0])!
@@ -72,7 +131,7 @@ enum HoleStyle {
 
     var colors: (top: CGColor, bottom: CGColor) {
         switch self {
-        case .white:  return (hex(0xF6F7F9), hex(0xE8EAEE))
+        case .white:  return (hex(0xF7F7F7), hex(0xEAEAEA))
         case .red:    return (hex(0xFF6B63), hex(0xF04B43))
         case .yellow: return (hex(0xFFCA42), hex(0xF2AA1B))
         case .green:  return (hex(0x36D650), hex(0x20B537))
@@ -170,14 +229,14 @@ func renderIcon(pixelSize: Int) -> CGImage {
 
     // Apple HIG soft ambient + downward key shadow on transparent canvas.
     ctx.saveGState()
-    ctx.setShadow(offset: CGSize(width: 0, height: -14), blur: 32, color: rgba(15, 20, 30, 0.24))
+    ctx.setShadow(offset: CGSize(width: 0, height: -14), blur: 32, color: rgba(0, 0, 0, 0.22))
     ctx.addPath(squircle)
     ctx.setFillColor(hex(0xFFFFFF))
     ctx.fillPath()
     ctx.restoreGState()
 
     ctx.saveGState()
-    ctx.setShadow(offset: CGSize(width: 0, height: -4), blur: 10, color: rgba(15, 20, 30, 0.12))
+    ctx.setShadow(offset: CGSize(width: 0, height: -4), blur: 10, color: rgba(0, 0, 0, 0.11))
     ctx.addPath(squircle)
     ctx.setFillColor(hex(0xFFFFFF))
     ctx.fillPath()
@@ -194,26 +253,26 @@ func renderIcon(pixelSize: Int) -> CGImage {
     ctx.scaleBy(x: bodyScale, y: bodyScale)
 
     let full = CGRect(x: 0, y: 0, width: 1024, height: 1024)
-    fillLinearGradient(in: ctx, rect: full, top: hex(0xFFFFFF), bottom: hex(0xEFEFF2))
+    fillLinearGradient(in: ctx, rect: full, top: hex(0xFFFFFF), bottom: hex(0xF0F0F0))
 
-    // Option 2-C finalized geometry: width 688, height 568, 5 circular holes, centered traffic lights.
-    let stripW: CGFloat = 688
+    // Horizontal filmstrip segment with straight top/bottom rails and serrated left/right cut edges.
+    let stripW: CGFloat = 716
     let stripH: CGFloat = 568
     let stripRect = CGRect(x: (1024 - stripW) / 2.0, y: (1024 - stripH) / 2.0, width: stripW, height: stripH)
-    let stripPath = roundedRectPath(stripRect, radius: 76)
+    let stripPath = serratedFilmstripPath(in: stripRect, notches: 7, depth: 26, tipRadius: 6, cornerRadius: 10)
 
-    // Elevation shadow under floating matte-graphite filmstrip.
+    // Elevation shadow under floating neutral matte-charcoal filmstrip.
     ctx.saveGState()
-    ctx.setShadow(offset: CGSize(width: 0, height: -18), blur: 36, color: rgba(16, 19, 26, 0.24))
+    ctx.setShadow(offset: CGSize(width: 0, height: -18), blur: 36, color: rgba(0, 0, 0, 0.24))
     ctx.addPath(stripPath)
-    ctx.setFillColor(hex(0x23262E))
+    ctx.setFillColor(hex(0x242424))
     ctx.fillPath()
     ctx.restoreGState()
 
     ctx.saveGState()
     ctx.addPath(stripPath)
     ctx.clip()
-    fillLinearGradient(in: ctx, rect: stripRect, top: hex(0x31353F), bottom: hex(0x1E2128))
+    fillLinearGradient(in: ctx, rect: stripRect, top: hex(0x343434), bottom: hex(0x202020))
 
     let centerW: CGFloat = 416
     let centerH: CGFloat = 334
@@ -225,14 +284,14 @@ func renderIcon(pixelSize: Int) -> CGImage {
 
     drawFiveSprockets(
         in: ctx, stripRect: stripRect, yCenter: topRailY,
-        diameter: 50, horizontalInset: 60, centeredTrafficLights: true
+        diameter: 50, horizontalInset: 74, centeredTrafficLights: true
     )
     drawFiveSprockets(
         in: ctx, stripRect: stripRect, yCenter: botRailY,
-        diameter: 50, horizontalInset: 60, centeredTrafficLights: false
+        diameter: 50, horizontalInset: 74, centeredTrafficLights: false
     )
 
-    // Left & right muted slate neighboring frames peeking smoothly inside the strip.
+    // Left & right matte #AAAAAA neighboring frames peeking smoothly inside the strip.
     let sideH: CGFloat = 298
     let sideY = (1024 - sideH) / 2.0
     let sideW: CGFloat = 240
@@ -244,8 +303,8 @@ func renderIcon(pixelSize: Int) -> CGImage {
         let p = roundedRectPath(side, radius: 28)
         ctx.saveGState()
         ctx.addPath(p)
-        ctx.clip()
-        fillLinearGradient(in: ctx, rect: side, top: hex(0x6D7483), bottom: hex(0x575E6C))
+        ctx.setFillColor(hex(0xAAAAAA))
+        ctx.fillPath()
         ctx.restoreGState()
     }
 
@@ -259,26 +318,26 @@ func renderIcon(pixelSize: Int) -> CGImage {
     ctx.strokePath()
     ctx.restoreGState()
 
-    // Elevated center pure-white active window frame.
+    // Elevated center matte #CCCCCC active window frame.
     let centerRect = CGRect(x: centerMinX, y: centerMinY, width: centerW, height: centerH)
     let centerPath = roundedRectPath(centerRect, radius: 38)
 
     ctx.saveGState()
     ctx.setShadow(offset: CGSize(width: 0, height: -10), blur: 28, color: rgba(0, 0, 0, 0.36))
     ctx.addPath(centerPath)
-    ctx.setFillColor(hex(0xFFFFFF))
+    ctx.setFillColor(hex(0xCCCCCC))
     ctx.fillPath()
     ctx.restoreGState()
 
     ctx.saveGState()
     ctx.addPath(centerPath)
-    ctx.clip()
-    fillLinearGradient(in: ctx, rect: centerRect, top: hex(0xFFFFFF), bottom: hex(0xF5F6F9))
+    ctx.setFillColor(hex(0xCCCCCC))
+    ctx.fillPath()
     ctx.restoreGState()
 
     ctx.saveGState()
     ctx.addPath(centerPath)
-    ctx.setStrokeColor(rgba(255, 255, 255, 0.96))
+    ctx.setStrokeColor(rgba(255, 255, 255, 0.30))
     ctx.setLineWidth(2.0)
     ctx.strokePath()
     ctx.restoreGState()
@@ -298,7 +357,7 @@ func renderIcon(pixelSize: Int) -> CGImage {
     // Ultra-fine outer hairline so light squircle stays defined on white Finder backgrounds.
     ctx.saveGState()
     ctx.addPath(squircle)
-    ctx.setStrokeColor(rgba(15, 23, 42, 0.10))
+    ctx.setStrokeColor(rgba(0, 0, 0, 0.10))
     ctx.setLineWidth(2.0)
     ctx.strokePath()
     ctx.restoreGState()
