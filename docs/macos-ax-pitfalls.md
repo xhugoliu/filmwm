@@ -132,3 +132,19 @@ This document records every non-obvious macOS Accessibility (`AXUIElement`), Ele
 - **Fix**:
   - Run `./scripts/setup-signing.sh` once to create a local self-signed code-signing identity (`FilmWM Local Dev`) in `login.keychain-db`.
   - `./scripts/bundle.sh` automatically detects and signs with it, pinning the Designated Requirement to the stable certificate leaf hash (`identifier "io.github.filmwm.app" and certificate leaf = H"..."`) so Accessibility permission persists across all future rebuilds.
+
+---
+
+## 13. Tray Apps Returning to `.accessory` / `orderOut` Leave Ghost Columns on `Cmd+W`
+
+- **Symptom**:
+  - Summoning a menu-bar / tray app (such as Tauri/Electron apps that switch `.accessory` → `.regular` when showing a window) and pressing `Cmd+W` closes the window visually back to the tray, but FilmWM leaves a full-width blank placeholder column in the strip until an unrelated app happens to emit an AX event seconds later.
+- **Measured Root Cause**:
+  - Tray apps running as `.accessory` at FilmWM startup or launch were skipped by `attachObserversToRunningApps` / `handleAppLaunched`, so they never received an `AXObserver` even after promoting to `.regular`.
+  - On `Cmd+W`, the app does **not** terminate or call `NSApp.hide` (`isHidden` stays `false`), and often calls `NSWindow.orderOut:` (~290–310ms after focus shifts) rather than destroying the `NSWindow` (`CGWindowID` stays alive offscreen while `AXWindows` becomes empty) while switching `activationPolicy` from `.regular` back to `.accessory` (~15ms after focus shifts).
+  - Meanwhile, macOS immediately activates the previously focused tiled app, hitting the early-return fast path in `WindowController.handleAppActivated`, which relayouts with the stale column still present and skips `scheduleSync`.
+- **Required Invariant**:
+  - Whenever a `.regular` app is discovered (`attachObserversToRunningApps`, `handleAppLaunched`, `handleAppActivated`, `syncAllWindows`), call `ensureAppObserved(app)` to attach both an `AXObserver` (including `kAXMainWindowChangedNotification`) and KVO on `NSRunningApplication.activationPolicy`.
+  - Trigger an immediate non-deferred `.lifecycle` sync when a managed app's `activationPolicy` leaves `.regular` (and never let overlapping `.event` syncs downgrade `.lifecycle` priority).
+  - Always schedule a quiet off-main-thread post-transition reconciliation sync (~360ms+) after `handleAppActivated` fast-path switches and `didDeactivateApplicationNotification` so `.regular`-staying apps that hide via delayed `orderOut` also collapse automatically.
+  - Prune inactive/non-`.regular` managed columns via zero-IPC `NSRunningApplication` checks before hotkey focus actions (`perform`) and guard `focusTargetWindow` so FilmWM never activates a hidden tray process.

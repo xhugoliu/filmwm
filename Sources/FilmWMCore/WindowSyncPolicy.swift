@@ -1,0 +1,74 @@
+import Foundation
+
+/// Categorizes window-synchronization triggers so lifecycle transitions (tray apps switching
+/// `.regular` <-> `.accessory`, window close/hide, app termination, display reconfiguration)
+/// are never downgraded or deferred behind noisy focus events.
+public enum WindowSyncReason: String, Codable, Equatable, Sendable {
+    case event
+    case actionEmpty
+    case lifecycle
+    case configReload
+    case display
+    case trustGranted
+    case startup
+
+    /// Higher priority wins when coalescing overlapping sync requests.
+    public var priority: Int {
+        switch self {
+        case .event: return 10
+        case .actionEmpty: return 20
+        case .lifecycle: return 30
+        case .configReload: return 40
+        case .display: return 50
+        case .trustGranted: return 60
+        case .startup: return 70
+        }
+    }
+
+    /// Only noisy general AX/reconciliation events defer while an animation is in flight.
+    /// Lifecycle transitions run immediately off `@MainActor` so removed slots collapse
+    /// smoothly mid-flight instead of leaving blank placeholders.
+    public var shouldDeferWhileAnimating: Bool {
+        self == .event
+    }
+
+    /// Whether this sync always forces a relayout even if topology and focus appear unchanged.
+    public var forcesRelayout: Bool {
+        switch self {
+        case .startup, .trustGranted, .configReload, .display:
+            return true
+        case .event, .actionEmpty, .lifecycle:
+            return false
+        }
+    }
+
+    /// Whether relayouts triggered by this sync should animate smoothly (vs snap statically).
+    public var shouldAnimateRelayout: Bool {
+        switch self {
+        case .startup, .trustGranted, .display:
+            return false
+        case .event, .actionEmpty, .lifecycle, .configReload:
+            return true
+        }
+    }
+
+    /// Whether settled width-constraint learning is allowed after this sync.
+    public var allowsConstraintVerification: Bool {
+        self != .display
+    }
+
+    /// Coalesces two overlapping sync requests without ever downgrading urgency.
+    public func merged(with other: WindowSyncReason) -> WindowSyncReason {
+        other.priority >= self.priority ? other : self
+    }
+
+    /// Returns a quiet off-main-thread reconciliation delay that clears both our slide animation
+    /// and macOS window close/`orderOut` transitions (~300ms on tray/Tauri apps).
+    public static func postTransitionReconcileDelay(
+        animationEnabled: Bool,
+        durationMs: Int
+    ) -> TimeInterval {
+        let animationSeconds = animationEnabled ? Double(max(40, durationMs)) / 1000.0 : 0
+        return max(0.36, animationSeconds + 0.14)
+    }
+}

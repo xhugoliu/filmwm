@@ -22,8 +22,11 @@ final class WindowController {
     private var lastPlacements: [WindowID: ColumnPlacement] = [:]
     private var floatingWindowIDs: Set<WindowID> = []
     private var observersByPID: [pid_t: AXObserver] = [:]
+    private var policyObservationsByPID: [pid_t: NSKeyValueObservation] = [:]
 
     private var syncDebounceWorkItem: DispatchWorkItem?
+    private var postTransitionSyncWorkItem: DispatchWorkItem?
+    private var scheduledSyncReason: WindowSyncReason?
     private var settleCheckWorkItem: DispatchWorkItem?
     private var statePersistWorkItem: DispatchWorkItem?
     private var trustPollTimer: Timer?
@@ -41,7 +44,7 @@ final class WindowController {
 
     private let syncQueue = DispatchQueue(label: "io.github.filmwm.sync", qos: .userInitiated)
     private var isSyncInFlight: Bool = false
-    private var pendingSyncReason: String?
+    private var pendingSyncReason: WindowSyncReason?
 
     init(configPath: String, statePath: String = FilmWMPaths.stateFilePath()) {
         self.config = FilmWMConfig()
@@ -97,12 +100,17 @@ final class WindowController {
         subscribeToWorkspaceNotifications()
         if trusted {
             attachObserversToRunningApps()
-            syncAllWindows(reason: "startup")
+            syncAllWindows(reason: .startup)
         }
     }
 
     func shutdown() {
         syncDebounceWorkItem?.cancel()
+        syncDebounceWorkItem = nil
+        postTransitionSyncWorkItem?.cancel()
+        postTransitionSyncWorkItem = nil
+        scheduledSyncReason = nil
+        pendingSyncReason = nil
         settleCheckWorkItem?.cancel()
         statePersistWorkItem?.cancel()
         statePersistWorkItem = nil
@@ -126,6 +134,10 @@ final class WindowController {
             )
         }
         observersByPID.removeAll()
+        for (_, observation) in policyObservationsByPID {
+            observation.invalidate()
+        }
+        policyObservationsByPID.removeAll()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
     }
@@ -140,7 +152,7 @@ final class WindowController {
                     self.trustPollTimer = nil
                     Log.info("Accessibility permission granted; activating window management.")
                     self.attachObserversToRunningApps()
-                    self.syncAllWindows(reason: "trust-granted")
+                    self.syncAllWindows(reason: .trustGranted)
                 }
             }
         }
@@ -150,7 +162,7 @@ final class WindowController {
 
     func perform(action: Action) {
         guard !stripState.isEmpty else {
-            syncAllWindows(reason: "action-empty")
+            syncAllWindows(reason: .actionEmpty)
             return
         }
 
@@ -163,6 +175,46 @@ final class WindowController {
             right: config.layout.outerRight
         ).width
 
+        // Fast in-memory liveness check (zero AX IPC): if a tray app already switched back to
+        // `.accessory` or hid/terminated before async sync completed, drop its ghost slot first
+        // so hotkey navigation never lands on a blank placeholder.
+        let staleIDs = inactiveManagedWindowIDs()
+        if !staleIDs.isEmpty {
+            let staleSet = Set(staleIDs)
+            let precomputedFocusTarget: WindowID?
+            switch action {
+            case .focusLeft:
+                precomputedFocusTarget = stripState.nextLiveWindowID(
+                    fromFocused: .left,
+                    infiniteLoop: config.layout.infiniteLoop,
+                    excluding: staleSet
+                )
+            case .focusRight:
+                precomputedFocusTarget = stripState.nextLiveWindowID(
+                    fromFocused: .right,
+                    infiniteLoop: config.layout.infiniteLoop,
+                    excluding: staleSet
+                )
+            case .moveLeft, .moveRight, .cycleWidth, .toggleFullWidth:
+                precomputedFocusTarget = nil
+            }
+
+            removeColumnsImmediately(staleIDs)
+            syncAllWindows(reason: .lifecycle)
+
+            guard !stripState.isEmpty else { return }
+            if case .focusLeft = action, let targetID = precomputedFocusTarget {
+                stripState.focus(id: targetID)
+                relayoutAndFocus(targetID: targetID, usableFrame: usableFrame)
+                return
+            }
+            if case .focusRight = action, let targetID = precomputedFocusTarget {
+                stripState.focus(id: targetID)
+                relayoutAndFocus(targetID: targetID, usableFrame: usableFrame)
+                return
+            }
+        }
+
         switch action {
         case .focusLeft:
             guard let targetID = stripState.focusAdjacent(.left, infiniteLoop: config.layout.infiniteLoop) else { return }
@@ -173,24 +225,32 @@ final class WindowController {
             relayoutAndFocus(targetID: targetID, usableFrame: usableFrame)
 
         case .moveLeft:
-            guard stripState.moveFocused(.left, infiniteLoop: config.layout.infiniteLoop) else { return }
-            relayout(usableFrame: usableFrame)
+            if stripState.moveFocused(.left, infiniteLoop: config.layout.infiniteLoop) || !staleIDs.isEmpty {
+                relayout(usableFrame: usableFrame)
+            }
 
         case .moveRight:
-            guard stripState.moveFocused(.right, infiniteLoop: config.layout.infiniteLoop) else { return }
-            relayout(usableFrame: usableFrame)
+            if stripState.moveFocused(.right, infiniteLoop: config.layout.infiniteLoop) || !staleIDs.isEmpty {
+                relayout(usableFrame: usableFrame)
+            }
 
         case .cycleWidth:
-            guard stripState.cycleFocusedWidth(
+            if stripState.cycleFocusedWidth(
                 presets: config.layout.widthPresets,
                 innerWidth: innerWidth,
                 gap: config.layout.gap
-            ) != nil else { return }
-            relayoutAfterExplicitWidthChange(usableFrame: usableFrame)
+            ) != nil {
+                relayoutAfterExplicitWidthChange(usableFrame: usableFrame)
+            } else if !staleIDs.isEmpty {
+                relayout(usableFrame: usableFrame)
+            }
 
         case .toggleFullWidth:
-            guard stripState.toggleFocusedFullWidth() != nil else { return }
-            relayoutAfterExplicitWidthChange(usableFrame: usableFrame)
+            if stripState.toggleFocusedFullWidth() != nil {
+                relayoutAfterExplicitWidthChange(usableFrame: usableFrame)
+            } else if !staleIDs.isEmpty {
+                relayout(usableFrame: usableFrame)
+            }
         }
     }
 
@@ -252,6 +312,10 @@ final class WindowController {
 
     private func focusTargetWindow(_ targetID: WindowID) {
         guard let record = liveWindows[targetID] else { return }
+        guard isManagedAppActive(pid: record.metadata.pid) else {
+            syncAllWindows(reason: .lifecycle)
+            return
+        }
         let warpCenter: Point?
         if config.focus.moveMouseToFocused, let placement = lastPlacements[targetID] {
             warpCenter = Point(x: placement.targetFrame.midX, y: placement.targetFrame.midY)
@@ -259,6 +323,62 @@ final class WindowController {
             warpCenter = nil
         }
         AXBridge.focusWindow(element: record.element, pid: record.metadata.pid, warpMouseTo: warpCenter)
+    }
+
+    private func isManagedAppActive(pid: pid_t) -> Bool {
+        guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
+        return !app.isTerminated && !app.isHidden && app.activationPolicy == .regular
+    }
+
+    private func hasManagedWindows(for pid: pid_t) -> Bool {
+        stripState.columns.contains { liveWindows[$0.id]?.metadata.pid == pid }
+            || liveWindows.values.contains { $0.metadata.pid == pid }
+    }
+
+    private func inactiveManagedWindowIDs() -> [WindowID] {
+        var pidActiveCache: [pid_t: Bool] = [:]
+        var stale: [WindowID] = []
+        for col in stripState.columns {
+            guard let record = liveWindows[col.id] else { continue }
+            let pid = record.metadata.pid
+            let active: Bool
+            if let cached = pidActiveCache[pid] {
+                active = cached
+            } else {
+                active = isManagedAppActive(pid: pid)
+                pidActiveCache[pid] = active
+            }
+            if !active {
+                stale.append(col.id)
+            }
+        }
+        return stale
+    }
+
+    private func removeColumnsImmediately(_ removedIDs: [WindowID]) {
+        guard !removedIDs.isEmpty else { return }
+        let columnsBeforeRemoval = stripState.columns
+        var prevMetaByID: [WindowID: (bundleID: String, title: String)] = [:]
+        prevMetaByID.reserveCapacity(removedIDs.count)
+        for wid in removedIDs {
+            if let rec = liveWindows[wid] {
+                prevMetaByID[wid] = (rec.metadata.bundleID, rec.metadata.title)
+            }
+        }
+        sessionMemory.recordRemovals(
+            removedIDs: removedIDs,
+            from: columnsBeforeRemoval,
+            metadataByID: prevMetaByID,
+            now: Date().timeIntervalSince1970
+        )
+        for wid in removedIDs {
+            _ = stripState.removeWindow(id: wid)
+            liveWindows.removeValue(forKey: wid)
+            lastAppliedFrames.removeValue(forKey: wid)
+            lastPlacements.removeValue(forKey: wid)
+            pruneVerifiedConstraints(for: wid)
+        }
+        scheduleStatePersist()
     }
 
     private func relayout(
@@ -432,6 +552,9 @@ final class WindowController {
             if sizeVerified {
                 jobObservedWidths[windowID] = observed.width
             }
+        } else {
+            // AX frame readback failed completely (window may have been closed/hidden mid-layout).
+            scheduleSync(delay: 0.08, reason: .lifecycle)
         }
 
         if pendingJobsInGeneration > 0 {
@@ -657,14 +780,40 @@ final class WindowController {
 
     // MARK: - Window Synchronization
 
-    private func scheduleSync(delay: TimeInterval = 0.06) {
+    private func scheduleSync(delay: TimeInterval = 0.06, reason: WindowSyncReason = .event) {
+        let mergedReason = scheduledSyncReason.map { $0.merged(with: reason) } ?? reason
+        scheduledSyncReason = mergedReason
         syncDebounceWorkItem?.cancel()
-        let effectiveDelay = springAnimator.isAnimating ? max(delay, 0.22) : delay
+        let effectiveDelay = (springAnimator.isAnimating && mergedReason.shouldDeferWhileAnimating)
+            ? max(delay, 0.22)
+            : delay
         let item = DispatchWorkItem { [weak self] in
-            self?.syncAllWindows(reason: "event")
+            guard let self else { return }
+            let nextReason = self.scheduledSyncReason ?? mergedReason
+            self.scheduledSyncReason = nil
+            self.syncDebounceWorkItem = nil
+            self.syncAllWindows(reason: nextReason)
         }
         syncDebounceWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + effectiveDelay, execute: item)
+    }
+
+    private func schedulePostTransitionSync(delay: TimeInterval) {
+        postTransitionSyncWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.postTransitionSyncWorkItem = nil
+            self.syncAllWindows(reason: .event)
+        }
+        postTransitionSyncWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func postTransitionSyncDelay() -> TimeInterval {
+        WindowSyncReason.postTransitionReconcileDelay(
+            animationEnabled: config.animation.enabled,
+            durationMs: config.animation.durationMs
+        )
     }
 
     private struct AppSnapshot: Sendable {
@@ -676,16 +825,16 @@ final class WindowController {
     /// Enumerates all regular applications' AX windows off the main thread (eliminating ~150ms
     /// main-thread stalls that would otherwise freeze VSync animation frames), then reconciles
     /// strip state on `@MainActor` and only triggers relayout when topology or focus actually changed.
-    private func syncAllWindows(reason: String) {
+    private func syncAllWindows(reason: WindowSyncReason) {
         guard AXBridge.isAccessibilityTrusted(prompt: false) else { return }
 
-        if springAnimator.isAnimating && reason == "event" {
-            scheduleSync(delay: 0.22)
+        if springAnimator.isAnimating && reason.shouldDeferWhileAnimating {
+            scheduleSync(delay: 0.22, reason: reason)
             return
         }
 
         if isSyncInFlight {
-            pendingSyncReason = reason
+            pendingSyncReason = pendingSyncReason.map { $0.merged(with: reason) } ?? reason
             return
         }
         isSyncInFlight = true
@@ -696,6 +845,9 @@ final class WindowController {
                   !app.isHidden,
                   app.processIdentifier != ownPID
             else { return nil }
+            // Ensure dynamically-promoted tray apps (`.accessory` -> `.regular`) also receive
+            // both an `AXObserver` and an `activationPolicy` KVO observation.
+            ensureAppObserved(app)
             let bundleID = app.bundleIdentifier ?? ""
             return AppSnapshot(
                 pid: app.processIdentifier,
@@ -769,18 +921,20 @@ final class WindowController {
     }
 
     private func applySyncSnapshot(
-        reason: String,
+        reason: WindowSyncReason,
         discoveredTiled: [WindowID: LiveWindowRecord],
         discoveredFloating: Set<WindowID>,
         allLive: [WindowID: LiveWindowRecord],
         activeFrontWindowID: WindowID?
     ) {
         let previousLiveWindows = liveWindows
+        let previousFocusedID = stripState.focusedID
         liveWindows = allLive
         floatingWindowIDs = discoveredFloating
 
         let now = Date().timeIntervalSince1970
         var topologyChanged = false
+        var focusedWasRemoved = false
 
         if let startupSnapshot = pendingStartupSnapshot, stripState.isEmpty {
             pendingStartupSnapshot = nil
@@ -806,6 +960,7 @@ final class WindowController {
             let columnsBeforeRemoval = stripState.columns
             let removedIDs = columnsBeforeRemoval.map(\.id).filter { discoveredTiled[$0] == nil }
             if !removedIDs.isEmpty {
+                focusedWasRemoved = previousFocusedID.map { removedIDs.contains($0) } ?? false
                 var prevMetaByID: [WindowID: (bundleID: String, title: String)] = [:]
                 prevMetaByID.reserveCapacity(removedIDs.count)
                 for wid in removedIDs {
@@ -884,7 +1039,7 @@ final class WindowController {
         // Synchronize external focus changes (Cmd+Tab, clicking a window, opening a new window).
         var focusChanged = false
         if Date() >= suppressedExternalFocusUntil,
-           !springAnimator.isAnimating,
+           (!springAnimator.isAnimating || focusedWasRemoved),
            let frontWID = activeFrontWindowID,
            stripState.index(of: frontWID) != nil,
            stripState.focusedID != frontWID
@@ -915,14 +1070,14 @@ final class WindowController {
             }
         }
 
-        let forceRelayout = (reason == "startup" || reason == "trust-granted" || reason == "config-reload" || reason == "display")
+        let forceRelayout = reason.forcesRelayout
         guard topologyChanged || focusChanged || constraintsRelaxed || displaySizeChanged || forceRelayout else {
             return
         }
 
         if let display {
-            let shouldAnimate = (reason != "startup" && reason != "trust-granted" && reason != "display" && !displaySizeChanged)
-            let allowVerification = reason != "display"
+            let shouldAnimate = reason.shouldAnimateRelayout && !displaySizeChanged
+            let allowVerification = reason.allowsConstraintVerification
                 && display.usableFrame.width >= StripLayoutEngine.minimumConstraintLearningDisplayWidth
             relayout(
                 usableFrame: display.usableFrame,
@@ -973,7 +1128,7 @@ final class WindowController {
             writer.restoreAllEnhancedUI()
         }
         hotkeyManager?.update(hotkeys: newConfig.hotkeys)
-        syncAllWindows(reason: "config-reload")
+        syncAllWindows(reason: .configReload)
     }
 
     // MARK: - Notifications & AXObservers
@@ -996,6 +1151,12 @@ final class WindowController {
             self,
             selector: #selector(handleAppActivated(_:)),
             name: NSWorkspace.didActivateApplicationNotification,
+            object: nil
+        )
+        ws.addObserver(
+            self,
+            selector: #selector(handleAppDeactivated(_:)),
+            name: NSWorkspace.didDeactivateApplicationNotification,
             object: nil
         )
         ws.addObserver(
@@ -1029,30 +1190,34 @@ final class WindowController {
         if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
            app.activationPolicy == .regular
         {
-            attachObserver(for: app.processIdentifier)
+            ensureAppObserved(app)
         }
-        scheduleSync(delay: 0.15)
+        scheduleSync(delay: 0.15, reason: .lifecycle)
     }
 
     @objc private func handleAppTerminated(_ note: Notification) {
         if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
             let pid = app.processIdentifier
-            detachObserver(for: pid)
+            detachAllObservations(for: pid)
             writer.removePID(pid)
         }
-        scheduleSync(delay: 0.05)
+        scheduleSync(delay: 0.05, reason: .lifecycle)
     }
 
     @objc private func handleAppActivated(_ note: Notification) {
-        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-           config.animation.enabled
-        {
-            writer.reassertEnhancedUISuppressed(for: app.processIdentifier)
+        let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        if let app {
+            if app.activationPolicy == .regular {
+                ensureAppObserved(app)
+            }
+            if config.animation.enabled {
+                writer.reassertEnhancedUISuppressed(for: app.processIdentifier)
+            }
         }
         if Date() < suppressedExternalFocusUntil {
             return
         }
-        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+        if let app,
            let wid = AXBridge.focusedWindowID(for: app.processIdentifier),
            stripState.index(of: wid) != nil
         {
@@ -1061,18 +1226,39 @@ final class WindowController {
                 if let display = AXBridge.primaryDisplaySnapshot(layout: config.layout) {
                     relayout(usableFrame: display.usableFrame)
                 }
+                // Always schedule a quiet off-main-thread reconciliation after fast-path focus
+                // switching: the previously focused app may have closed/hidden its window via
+                // `orderOut` without firing `didTerminate` or `didHide` (e.g. tray apps on Cmd+W).
+                schedulePostTransitionSync(delay: postTransitionSyncDelay())
                 return
             }
         }
-        scheduleSync(delay: 0.05)
+        scheduleSync(delay: 0.05, reason: .event)
+    }
+
+    @objc private func handleAppDeactivated(_ note: Notification) {
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+            return
+        }
+        let pid = app.processIdentifier
+        guard hasManagedWindows(for: pid) else { return }
+
+        if app.isTerminated || app.isHidden || app.activationPolicy != .regular {
+            detachAXObserver(for: pid)
+            syncAllWindows(reason: .lifecycle)
+            return
+        }
+        if Date() >= suppressedExternalFocusUntil {
+            schedulePostTransitionSync(delay: postTransitionSyncDelay())
+        }
     }
 
     @objc private func handleWorkspaceEvent(_ note: Notification) {
-        scheduleSync(delay: 0.08)
+        scheduleSync(delay: 0.08, reason: .lifecycle)
     }
 
     @objc private func handleDisplayChanged(_ note: Notification) {
-        syncAllWindows(reason: "display")
+        syncAllWindows(reason: .display)
     }
 
     private func attachObserversToRunningApps() {
@@ -1080,7 +1266,47 @@ final class WindowController {
         for app in NSWorkspace.shared.runningApplications
             where app.activationPolicy == .regular && app.processIdentifier != ownPID
         {
-            attachObserver(for: app.processIdentifier)
+            ensureAppObserved(app)
+        }
+    }
+
+    private func ensureAppObserved(_ app: NSRunningApplication) {
+        let pid = app.processIdentifier
+        guard pid != ProcessInfo.processInfo.processIdentifier,
+              !app.isTerminated
+        else { return }
+
+        if policyObservationsByPID[pid] == nil {
+            let observation = app.observe(\.activationPolicy, options: [.old, .new]) { [weak self] observedApp, change in
+                let newPolicy = change.newValue ?? observedApp.activationPolicy
+                if let oldPolicy = change.oldValue, oldPolicy == newPolicy {
+                    return
+                }
+                Task { @MainActor [weak self] in
+                    self?.handleAppActivationPolicyChanged(pid: pid, newPolicy: newPolicy)
+                }
+            }
+            policyObservationsByPID[pid] = observation
+        }
+
+        if app.activationPolicy == .regular {
+            attachObserver(for: pid)
+        }
+    }
+
+    private func handleAppActivationPolicyChanged(
+        pid: pid_t,
+        newPolicy: NSApplication.ActivationPolicy
+    ) {
+        if newPolicy == .regular {
+            attachObserver(for: pid)
+            scheduleSync(delay: 0.06, reason: .lifecycle)
+            return
+        }
+
+        detachAXObserver(for: pid)
+        if hasManagedWindows(for: pid) {
+            syncAllWindows(reason: .lifecycle)
         }
     }
 
@@ -1107,6 +1333,7 @@ final class WindowController {
             kAXWindowCreatedNotification,
             kAXUIElementDestroyedNotification,
             kAXFocusedWindowChangedNotification,
+            kAXMainWindowChangedNotification,
             kAXWindowMiniaturizedNotification,
             kAXWindowDeminiaturizedNotification,
         ]
@@ -1118,18 +1345,31 @@ final class WindowController {
         observersByPID[pid] = obs
     }
 
-    private func detachObserver(for pid: pid_t) {
+    private func detachAXObserver(for pid: pid_t) {
         guard let obs = observersByPID.removeValue(forKey: pid) else { return }
         CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
     }
 
+    private func detachAllObservations(for pid: pid_t) {
+        detachAXObserver(for: pid)
+        policyObservationsByPID.removeValue(forKey: pid)?.invalidate()
+    }
+
     private func handleAXNotification(_ notification: String) {
-        if notification == kAXFocusedWindowChangedNotification
+        if notification == kAXUIElementDestroyedNotification
+            || notification == kAXWindowMiniaturizedNotification
+            || notification == kAXWindowDeminiaturizedNotification
+        {
+            scheduleSync(delay: 0.05, reason: .lifecycle)
+            return
+        }
+        if (notification == kAXFocusedWindowChangedNotification
+            || notification == kAXMainWindowChangedNotification)
             && (Date() < suppressedExternalFocusUntil || springAnimator.isAnimating)
         {
             return
         }
-        scheduleSync(delay: 0.06)
+        scheduleSync(delay: 0.06, reason: .event)
     }
 
     // MARK: - IPC

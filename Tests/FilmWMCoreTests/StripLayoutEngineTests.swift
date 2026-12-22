@@ -432,4 +432,60 @@ struct StripLayoutEngineTests {
         #expect(state.columns[1].knownMinWidth == nil)
         #expect(state.clearAllWidthConstraints() == false)
     }
+
+    @Test("WindowSyncReason merges without downgrading lifecycle priority and computes post-transition delay")
+    func windowSyncReasonPolicy() {
+        #expect(WindowSyncReason.event.shouldDeferWhileAnimating == true)
+        #expect(WindowSyncReason.lifecycle.shouldDeferWhileAnimating == false)
+        #expect(WindowSyncReason.display.shouldDeferWhileAnimating == false)
+
+        #expect(WindowSyncReason.lifecycle.merged(with: .event) == .lifecycle)
+        #expect(WindowSyncReason.event.merged(with: .lifecycle) == .lifecycle)
+        #expect(WindowSyncReason.display.merged(with: .lifecycle) == .display)
+        #expect(WindowSyncReason.startup.merged(with: .configReload) == .startup)
+
+        #expect(WindowSyncReason.startup.shouldAnimateRelayout == false)
+        #expect(WindowSyncReason.display.shouldAnimateRelayout == false)
+        #expect(WindowSyncReason.lifecycle.shouldAnimateRelayout == true)
+        #expect(WindowSyncReason.lifecycle.forcesRelayout == false)
+        #expect(WindowSyncReason.configReload.forcesRelayout == true)
+
+        #expect(WindowSyncReason.postTransitionReconcileDelay(animationEnabled: true, durationMs: 180) == 0.36)
+        #expect(WindowSyncReason.postTransitionReconcileDelay(animationEnabled: false, durationMs: 180) == 0.36)
+        #expect(abs(WindowSyncReason.postTransitionReconcileDelay(animationEnabled: true, durationMs: 300) - 0.44) < 0.001)
+    }
+
+    @Test("nextLiveWindowID skips stale tray columns across focus directions and wrap boundaries")
+    func nextLiveWindowIDSkipsStaleColumns() {
+        // [10, 20(focused), 30(stale), 40]
+        var state = StripState(
+            columns: [
+                StripColumn(id: 10, widthSpec: .proportion(0.5)),
+                StripColumn(id: 20, widthSpec: .proportion(0.5)),
+                StripColumn(id: 30, widthSpec: .appInitial(1200)),
+                StripColumn(id: 40, widthSpec: .proportion(0.5)),
+            ],
+            focusedID: 20
+        )
+        #expect(state.nextLiveWindowID(fromFocused: .right, infiniteLoop: true, excluding: [30]) == 40)
+        #expect(state.nextLiveWindowID(fromFocused: .left, infiniteLoop: true, excluding: [30]) == 10)
+
+        // Focused column itself is stale: right lands on 40, left lands on 20.
+        state.focus(id: 30)
+        #expect(state.nextLiveWindowID(fromFocused: .right, infiniteLoop: true, excluding: [30]) == 40)
+        #expect(state.nextLiveWindowID(fromFocused: .left, infiniteLoop: true, excluding: [30]) == 20)
+
+        // Trailing column is stale and focused: right wraps to 10 when looping, or falls back to 20 when non-looping.
+        state.focus(id: 40)
+        #expect(state.nextLiveWindowID(fromFocused: .right, infiniteLoop: true, excluding: [30, 40]) == 10)
+        #expect(state.nextLiveWindowID(fromFocused: .right, infiniteLoop: false, excluding: [30, 40]) == 20)
+
+        // Leading column is stale and focused: left wraps to 40 when looping, or falls back to 20 when non-looping.
+        state.focus(id: 10)
+        #expect(state.nextLiveWindowID(fromFocused: .left, infiniteLoop: true, excluding: [10]) == 40)
+        #expect(state.nextLiveWindowID(fromFocused: .left, infiniteLoop: false, excluding: [10]) == 20)
+
+        // All columns stale -> nil.
+        #expect(state.nextLiveWindowID(fromFocused: .right, infiniteLoop: true, excluding: [10, 20, 30, 40]) == nil)
+    }
 }

@@ -248,6 +248,69 @@ public struct StripState: Codable, Equatable, Sendable {
         return focusedID
     }
 
+    /// Resolves the next live column in `direction` from the currently focused column while
+    /// skipping any stale IDs (e.g. tray apps that just switched back to `.accessory`).
+    public func nextLiveWindowID(
+        fromFocused direction: Direction,
+        infiniteLoop: Bool,
+        excluding staleIDs: Set<WindowID>
+    ) -> WindowID? {
+        guard !columns.isEmpty else { return nil }
+        let liveColumns = columns.filter { !staleIDs.contains($0.id) }
+        guard !liveColumns.isEmpty else { return nil }
+
+        guard let current = focusedID, let startIdx = index(of: current) else {
+            return liveColumns.first?.id
+        }
+
+        let count = columns.count
+        switch direction {
+        case .right:
+            for step in 1..<count {
+                let candidateIdx = startIdx + step
+                if candidateIdx < count {
+                    let id = columns[candidateIdx].id
+                    if !staleIDs.contains(id) { return id }
+                } else if infiniteLoop {
+                    let id = columns[candidateIdx - count].id
+                    if !staleIDs.contains(id) { return id }
+                } else {
+                    break
+                }
+            }
+            if !staleIDs.contains(current) {
+                return current
+            }
+            for idx in stride(from: startIdx - 1, through: 0, by: -1) {
+                let id = columns[idx].id
+                if !staleIDs.contains(id) { return id }
+            }
+            return liveColumns.last?.id
+
+        case .left:
+            for step in 1..<count {
+                let candidateIdx = startIdx - step
+                if candidateIdx >= 0 {
+                    let id = columns[candidateIdx].id
+                    if !staleIDs.contains(id) { return id }
+                } else if infiniteLoop {
+                    let id = columns[candidateIdx + count].id
+                    if !staleIDs.contains(id) { return id }
+                } else {
+                    break
+                }
+            }
+            if !staleIDs.contains(current) {
+                return current
+            }
+            for idx in (startIdx + 1)..<count {
+                let id = columns[idx].id
+                if !staleIDs.contains(id) { return id }
+            }
+            return liveColumns.first?.id
+        }
+    }
+
     /// Reorders the currently focused column left or right. Returns true if order changed.
     @discardableResult
     public mutating func moveFocused(_ direction: Direction, infiniteLoop: Bool) -> Bool {
