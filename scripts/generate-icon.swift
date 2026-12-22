@@ -291,7 +291,7 @@ func renderIcon(pixelSize: Int) -> CGImage {
         diameter: 50, horizontalInset: 74, centeredTrafficLights: false
     )
 
-    // Left & right matte #AAAAAA neighboring frames peeking smoothly inside the strip.
+    // Left & right matte #CCCCCC neighboring frames peeking smoothly inside the strip.
     let sideH: CGFloat = 298
     let sideY = (1024 - sideH) / 2.0
     let sideW: CGFloat = 240
@@ -303,7 +303,7 @@ func renderIcon(pixelSize: Int) -> CGImage {
         let p = roundedRectPath(side, radius: 28)
         ctx.saveGState()
         ctx.addPath(p)
-        ctx.setFillColor(hex(0xAAAAAA))
+        ctx.setFillColor(hex(0xCCCCCC))
         ctx.fillPath()
         ctx.restoreGState()
     }
@@ -318,26 +318,26 @@ func renderIcon(pixelSize: Int) -> CGImage {
     ctx.strokePath()
     ctx.restoreGState()
 
-    // Elevated center matte #CCCCCC active window frame.
+    // Elevated center matte #EEEEEE active window frame.
     let centerRect = CGRect(x: centerMinX, y: centerMinY, width: centerW, height: centerH)
     let centerPath = roundedRectPath(centerRect, radius: 38)
 
     ctx.saveGState()
     ctx.setShadow(offset: CGSize(width: 0, height: -10), blur: 28, color: rgba(0, 0, 0, 0.36))
     ctx.addPath(centerPath)
-    ctx.setFillColor(hex(0xCCCCCC))
+    ctx.setFillColor(hex(0xEEEEEE))
     ctx.fillPath()
     ctx.restoreGState()
 
     ctx.saveGState()
     ctx.addPath(centerPath)
-    ctx.setFillColor(hex(0xCCCCCC))
+    ctx.setFillColor(hex(0xEEEEEE))
     ctx.fillPath()
     ctx.restoreGState()
 
     ctx.saveGState()
     ctx.addPath(centerPath)
-    ctx.setStrokeColor(rgba(255, 255, 255, 0.30))
+    ctx.setStrokeColor(rgba(255, 255, 255, 0.38))
     ctx.setLineWidth(2.0)
     ctx.strokePath()
     ctx.restoreGState()
