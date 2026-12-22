@@ -6,7 +6,7 @@
 
 # FilmWM
 
-**简体中文** · [English](#en)
+<p align="center"><a href="#en">English</a></p>
 
 一款纯 Swift 从零编写、零外部依赖、键盘优先的 macOS 水平胶片滚动窗口管理器——灵感源自 GNOME PaperWM 与 Niri。
 
@@ -141,7 +141,7 @@ filmwmctl quit
 
 # FilmWM
 
-[简体中文](#zh) · **English**
+<p align="center"><a href="#zh">简体中文</a></p>
 
 A clean-room, zero-dependency, keyboard-first horizontal filmstrip scrolling window manager for macOS — inspired by GNOME PaperWM and Niri, built in pure Swift.
 
