@@ -10,6 +10,10 @@ A clean-room, zero-dependency, keyboard-first horizontal filmstrip scrolling win
 - **Zero external dependencies**: Pure Swift 6 + macOS system frameworks (`AppKit`, `ApplicationServices`, `Carbon`, `CoreGraphics`)
 - **Zero UI chrome**: No Dock icon, no menu bar icon, no custom top bar, no borders, no overview, no embedded terminal
 
+<p align="center">
+  <img src="./Assets/demo.gif" alt="FilmWM demo showing focus switching, infinite loop wrap-around, column reordering, golden-ratio width cycling, and full-width toggle" width="840" />
+</p>
+
 ## Features
 
 - **Single horizontal scrolling strip**:
@@ -121,4 +125,4 @@ Source layout:
 - `Sources/FilmWMCore/` — Platform-independent pure Swift core (`MinimalTOMLParser`, `FilmWMConfig`, `HotkeySpec`, `RuleEngine`, `StripState`, `StripLayoutEngine`, `StripSessionMemory`, `StripAnimationEngine`, `IPCProtocol`), covered by unit tests in `Tests/FilmWMCoreTests/`.
 - `Sources/FilmWM/` — Headless macOS daemon (`AXBridge`, `AXWindowWriter`, `DisplayLinkAnimator`, `HotkeyManager`, `ConfigWatcher`, `StateStore`, `IPCServer`, `WindowController`).
 - `Sources/FilmWMCLI/` — Lightweight Unix socket client (`filmwmctl`).
-- `Assets/` & `scripts/generate-icon.swift` — Pure CoreGraphics macOS `AppIcon.icns` generator and icon assets.
+- `Assets/`, `scripts/generate-icon.swift`, & `scripts/generate-demo.sh` — Pure CoreGraphics macOS `AppIcon.icns` generator, README demo GIF generator (`scripts/generate-demo.swift`), and visual assets.
