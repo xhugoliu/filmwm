@@ -440,7 +440,9 @@ public struct StripState: Codable, Equatable, Sendable {
         id: WindowID,
         observedWidth: Double,
         requestedWidth: Double,
-        tolerance: Double = 6.0
+        tolerance: Double = 6.0,
+        allowMaxWidthLearning: Bool = true,
+        allowMinWidthLearning: Bool = true
     ) -> Bool {
         guard let idx = index(of: id), observedWidth >= 120 else { return false }
         let roundedObserved = observedWidth.rounded()
@@ -448,7 +450,9 @@ public struct StripState: Codable, Equatable, Sendable {
         if roundedObserved < requestedWidth - tolerance {
             // Window refused to grow as wide as requested -> upper/fixed width limit.
             var changed = false
-            if columns[idx].knownMaxWidth.map({ abs($0 - roundedObserved) > 1.0 }) ?? true {
+            if allowMaxWidthLearning,
+               columns[idx].knownMaxWidth.map({ abs($0 - roundedObserved) > 1.0 }) ?? true
+            {
                 columns[idx].knownMaxWidth = roundedObserved
                 changed = true
             }
@@ -461,7 +465,9 @@ public struct StripState: Codable, Equatable, Sendable {
         } else if roundedObserved > requestedWidth + tolerance {
             // Window refused to shrink as narrow as requested -> lower/minimum width limit.
             var changed = false
-            if columns[idx].knownMinWidth.map({ abs($0 - roundedObserved) > 1.0 }) ?? true {
+            if allowMinWidthLearning,
+               columns[idx].knownMinWidth.map({ abs($0 - roundedObserved) > 1.0 }) ?? true
+            {
                 columns[idx].knownMinWidth = roundedObserved
                 changed = true
             }
@@ -493,9 +499,18 @@ public enum StripLayoutEngine {
     /// Prevents tiny headless fallback or narrow remote/mirroring displays from poisoning constraints.
     public static let minimumConstraintLearningDisplayWidth: Double = 800
 
-    /// Returns `true` only when a placement is safely on-screen inside a normal display,
-    /// avoiding offscreen/edge WindowServer clamping from poisoning learned width constraints.
+    /// Returns `true` when `placement` is eligible to learn a `knownMaxWidth` or `knownMinWidth`
+    /// constraint on `usableFrame`.
+    /// - Both bounds require a normal display (`width >= minimumConstraintLearningDisplayWidth`)
+    ///   and reject parked offscreen columns.
+    /// - `knownMaxWidth` (window refused to grow) requires the column to be focused or fully inside
+    ///   `usableFrame`, avoiding offscreen/edge WindowServer clamping from poisoning upper bounds.
+    /// - `knownMinWidth` (window refused to shrink) is allowed for any `.focused` or `.visible`
+    ///   column (including partially-offscreen neighbors such as Music beside the focused window),
+    ///   because screen-edge clamping never forces a window wider than requested and learning the
+    ///   minimum width immediately eliminates neighbor overlap.
     public static func canLearnWidthConstraint(
+        kind: WidthConstraintBoundKind,
         placement: ColumnPlacement,
         usableFrame: Rect
     ) -> Bool {
@@ -506,9 +521,23 @@ public enum StripLayoutEngine {
         case .focused:
             return true
         case .visible:
-            return placement.targetFrame.minX >= usableFrame.minX - 1.0
-                && placement.targetFrame.maxX <= usableFrame.maxX + 1.0
+            switch kind {
+            case .minWidth:
+                return true
+            case .maxWidth:
+                return placement.targetFrame.minX >= usableFrame.minX - 1.0
+                    && placement.targetFrame.maxX <= usableFrame.maxX + 1.0
+            }
         }
+    }
+
+    /// Returns `true` when a placement is safely on-screen inside a normal display for learning
+    /// upper width bounds (`knownMaxWidth`).
+    public static func canLearnWidthConstraint(
+        placement: ColumnPlacement,
+        usableFrame: Rect
+    ) -> Bool {
+        canLearnWidthConstraint(kind: .maxWidth, placement: placement, usableFrame: usableFrame)
     }
 
     /// Plans a small non-disruptive width probe when a learned `knownMaxWidth` or `knownMinWidth`

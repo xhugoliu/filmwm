@@ -334,7 +334,7 @@ struct StripLayoutEngineTests {
         #expect(FrameInterpolator.lerp(from: a, to: b, progress: 0.5).x > 50)
     }
 
-    @Test("Constraint learning rejects parked, partially-offscreen, and narrow/headless displays")
+    @Test("Constraint learning rejects parked and narrow displays, blocks offscreen maxWidth, and allows visible minWidth")
     func constraintLearningEligibilityGuards() {
         let state = StripState(
             columns: [
@@ -354,7 +354,15 @@ struct StripLayoutEngineTests {
         #expect(StripLayoutEngine.canLearnWidthConstraint(placement: placements[3], usableFrame: usable) == false)
         #expect(StripLayoutEngine.canLearnWidthConstraint(placement: placements[4], usableFrame: usable) == false)
 
-        // Fully on-screen visible neighbor is eligible on a normal display.
+        // Min-width learning is allowed for partially-offscreen visible neighbors (to prevent overlap),
+        // while parked columns remain ineligible for both bounds.
+        #expect(StripLayoutEngine.canLearnWidthConstraint(kind: .minWidth, placement: placements[0], usableFrame: usable) == false)
+        #expect(StripLayoutEngine.canLearnWidthConstraint(kind: .minWidth, placement: placements[1], usableFrame: usable) == true)
+        #expect(StripLayoutEngine.canLearnWidthConstraint(kind: .minWidth, placement: placements[2], usableFrame: usable) == true)
+        #expect(StripLayoutEngine.canLearnWidthConstraint(kind: .minWidth, placement: placements[3], usableFrame: usable) == true)
+        #expect(StripLayoutEngine.canLearnWidthConstraint(kind: .minWidth, placement: placements[4], usableFrame: usable) == false)
+
+        // Fully on-screen visible neighbor is eligible for both bounds on a normal display.
         let narrowState = StripState(
             columns: [
                 StripColumn(id: 1, widthSpec: .appInitial(400)),
@@ -364,11 +372,141 @@ struct StripLayoutEngineTests {
         )
         let narrowPlacements = StripLayoutEngine.layout(state: narrowState, usableFrame: usable, config: config)
         #expect(StripLayoutEngine.canLearnWidthConstraint(placement: narrowPlacements[0], usableFrame: usable) == true)
+        #expect(StripLayoutEngine.canLearnWidthConstraint(kind: .minWidth, placement: narrowPlacements[0], usableFrame: usable) == true)
 
         // Portrait/headless narrow display (< 800px) must NEVER learn persistent width constraints.
         let portraitDisplay = Rect(x: 0, y: 30, width: 540, height: 926)
         let portraitPlacements = StripLayoutEngine.layout(state: narrowState, usableFrame: portraitDisplay, config: config)
         #expect(StripLayoutEngine.canLearnWidthConstraint(placement: portraitPlacements[1], usableFrame: portraitDisplay) == false)
+        #expect(StripLayoutEngine.canLearnWidthConstraint(kind: .minWidth, placement: portraitPlacements[1], usableFrame: portraitDisplay) == false)
+    }
+
+    @Test("Partially-offscreen left neighbor learns minWidth to eliminate overlap without poisoning maxWidth")
+    func partiallyOffscreenNeighborLearnsMinWidthWithoutPoisoningMaxWidth() {
+        // Mirrors Music (0.38195 -> 874px, actual min 980px) to the left of focused Antigravity (0.5 -> 1144px)
+        // after a display resolution change cleared learned width constraints.
+        var state = StripState(
+            columns: [
+                StripColumn(id: 1715, widthSpec: .proportion(0.38195)),
+                StripColumn(id: 9412, widthSpec: .proportion(0.5)),
+                StripColumn(id: 4759, widthSpec: .proportion(0.5)),
+            ],
+            focusedID: 9412
+        )
+        let initial = StripLayoutEngine.layout(state: state, usableFrame: usable, config: config)
+        #expect(initial[0].targetFrame == Rect(x: -310, y: 30, width: 874, height: 1266))
+        #expect(initial[0].visibility == .visible)
+        #expect(StripLayoutEngine.canLearnWidthConstraint(kind: .maxWidth, placement: initial[0], usableFrame: usable) == false)
+        #expect(StripLayoutEngine.canLearnWidthConstraint(kind: .minWidth, placement: initial[0], usableFrame: usable) == true)
+
+        // Music stays 980px when requested 874px -> learns knownMinWidth = 980 and eliminates the 90px overlap.
+        let musicLearned = state.recordSettledWidth(
+            id: 1715,
+            observedWidth: 980,
+            requestedWidth: initial[0].targetFrame.width,
+            allowMaxWidthLearning: false,
+            allowMinWidthLearning: true
+        )
+        #expect(musicLearned == true)
+        #expect(state.columns[0].knownMinWidth == 980)
+        #expect(state.columns[0].knownMaxWidth == nil)
+
+        // Partially-offscreen right neighbor clamped smaller by screen edge must NOT poison knownMaxWidth.
+        let chromeLearned = state.recordSettledWidth(
+            id: 4759,
+            observedWidth: 900,
+            requestedWidth: initial[2].targetFrame.width,
+            allowMaxWidthLearning: false,
+            allowMinWidthLearning: true
+        )
+        #expect(chromeLearned == false)
+        #expect(state.columns[2].knownMaxWidth == nil)
+
+        let healed = StripLayoutEngine.layout(state: state, usableFrame: usable, config: config)
+        #expect(healed[0].targetFrame == Rect(x: -416, y: 30, width: 980, height: 1266))
+        #expect(healed[1].targetFrame == Rect(x: 580, y: 30, width: 1144, height: 1266))
+        #expect(healed[1].targetFrame.minX - healed[0].targetFrame.maxX == 16)
+    }
+
+    @Test("Short 60Hz easeOutCubic animations still emit final commit without waking unchanged parked windows")
+    func shortEaseOutAnimationStillEmitsFinalCommitWithoutWakingParkedWindows() {
+        var state = StripState(
+            columns: [
+                StripColumn(id: 1, widthSpec: .proportion(0.38195)), // 874
+                StripColumn(id: 2, widthSpec: .proportion(0.5)),     // 1144 (focused)
+                StripColumn(id: 3, widthSpec: .proportion(0.5)),     // 1144
+                StripColumn(id: 4, widthSpec: .proportion(0.5)),     // 1144 (parkedRight)
+            ],
+            focusedID: 2
+        )
+        var engine = StripAnimationEngine(durationMs: 180)
+        let p0 = StripLayoutEngine.layout(state: state, usableFrame: usable, config: config)
+        #expect(p0[3].visibility == .parkedRight)
+        engine.syncStatic(placements: p0, usableFrame: usable, parkingVisiblePx: 1)
+
+        // Focus col 1 (delta = +1025px < 1230px): at 60Hz, tick 10 rounds to exact final pixels.
+        state.focus(id: 1)
+        let p1 = StripLayoutEngine.layout(state: state, usableFrame: usable, config: config)
+        engine.retarget(to: p1, usableFrame: usable, parkingVisiblePx: 1)
+
+        var allUpdates: [AnimationFrameUpdate] = []
+        var finalUpdates: [AnimationFrameUpdate] = []
+        var done = false
+        var ticks = 0
+        while !done && ticks < 20 {
+            let (updates, finished) = engine.step(dt: 1.0 / 60.0)
+            allUpdates.append(contentsOf: updates)
+            if finished {
+                finalUpdates = updates
+            }
+            done = finished
+            ticks += 1
+        }
+
+        #expect(done == true)
+        // Animated windows (1, 2, 3) MUST receive an authoritative isFinal=true commit on the final tick.
+        let finalIDs = Set(finalUpdates.filter(\.isFinal).map(\.windowID))
+        #expect(finalIDs == Set([1, 2, 3]))
+        // Unchanged parkedRight window (4) MUST still emit 0 AX writes across the entire animation.
+        #expect(allUpdates.contains(where: { $0.windowID == 4 }) == false)
+
+        // Shrinking col 1 from 0.61804 (1414) -> 0.38195 (874, delta = 540px) also emits isFinal=true.
+        let wideState = StripState(
+            columns: [StripColumn(id: 1, widthSpec: .proportion(0.61804))],
+            focusedID: 1
+        )
+        let pWide = StripLayoutEngine.layout(state: wideState, usableFrame: usable, config: config)
+        engine.syncStatic(placements: pWide, usableFrame: usable, parkingVisiblePx: 1)
+        let narrowState = StripState(
+            columns: [StripColumn(id: 1, widthSpec: .proportion(0.38195))],
+            focusedID: 1
+        )
+        let pNarrow = StripLayoutEngine.layout(state: narrowState, usableFrame: usable, config: config)
+        engine.retarget(to: pNarrow, usableFrame: usable, parkingVisiblePx: 1)
+
+        var shrinkFinal: [AnimationFrameUpdate] = []
+        done = false
+        ticks = 0
+        while !done && ticks < 20 {
+            let (updates, finished) = engine.step(dt: 1.0 / 60.0)
+            if finished { shrinkFinal = updates }
+            done = finished
+            ticks += 1
+        }
+        #expect(shrinkFinal.count == 1)
+        #expect(shrinkFinal[0].windowID == 1)
+        #expect(shrinkFinal[0].isFinal == true)
+        #expect(shrinkFinal[0].frame.width == 874)
+
+        // When retargeting a brand-new window already at its target (`!engine.isAnimating`),
+        // a single step immediately emits an authoritative `isFinal: true` commit.
+        var freshEngine = StripAnimationEngine(durationMs: 180)
+        freshEngine.retarget(to: pNarrow, usableFrame: usable, parkingVisiblePx: 1)
+        #expect(freshEngine.isAnimating == false)
+        let (staticUpdates, staticDone) = freshEngine.step(dt: 1.0 / 60.0)
+        #expect(staticDone == true)
+        #expect(staticUpdates.count == 1)
+        #expect(staticUpdates[0].isFinal == true)
     }
 
     @Test("Constraint probe plans breakout tests for stale knownMaxWidth and knownMinWidth without disturbing normal windows")
@@ -449,6 +587,11 @@ struct StripLayoutEngineTests {
         #expect(WindowSyncReason.lifecycle.shouldAnimateRelayout == true)
         #expect(WindowSyncReason.lifecycle.forcesRelayout == false)
         #expect(WindowSyncReason.configReload.forcesRelayout == true)
+
+        #expect(WindowSyncReason.display.allowsConstraintVerification == true)
+        #expect(WindowSyncReason.display.constraintVerificationDelay == 0.75)
+        #expect(WindowSyncReason.startup.constraintVerificationDelay == 0.45)
+        #expect(WindowSyncReason.event.constraintVerificationDelay == 0.18)
 
         #expect(WindowSyncReason.postTransitionReconcileDelay(animationEnabled: true, durationMs: 180) == 0.36)
         #expect(WindowSyncReason.postTransitionReconcileDelay(animationEnabled: false, durationMs: 180) == 0.36)

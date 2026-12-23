@@ -57,17 +57,24 @@ public struct AnimatedLogicalWindow: Equatable, Sendable {
     public var currentLogical: Rect
     public var targetLogical: Rect
     public var lastEmittedScreen: Rect?
+    /// Tracks whether at least one intermediate frame (`isFinal == false`) was emitted without
+    /// a subsequent final authoritative commit (`isFinal == true`). Ensures `easeOutCubic`
+    /// animations that round to the exact target integer frame on the penultimate tick still
+    /// emit one final commit so `applyFrameDetailed` verifies settled size & position.
+    public var needsFinalCommit: Bool
 
     public init(
         startLogical: Rect,
         currentLogical: Rect,
         targetLogical: Rect,
-        lastEmittedScreen: Rect? = nil
+        lastEmittedScreen: Rect? = nil,
+        needsFinalCommit: Bool = false
     ) {
         self.startLogical = startLogical
         self.currentLogical = currentLogical
         self.targetLogical = targetLogical
         self.lastEmittedScreen = lastEmittedScreen
+        self.needsFinalCommit = needsFinalCommit
     }
 
     public var isAtTarget: Bool {
@@ -241,13 +248,22 @@ public struct StripAnimationEngine: Equatable, Sendable {
     }
 
     /// Advances the shared finite-duration ease-out timeline by `dt` seconds.
-    /// Emits updates ONLY for windows whose clamped screen frame actually changed.
+    /// Emits updates ONLY for windows whose clamped screen frame actually changed, plus a single
+    /// authoritative `isFinal: true` commit on completion for any window that emitted intermediate
+    /// frames during this animation (so unchanged parked windows still emit 0 AX writes).
     public mutating func step(dt: Double) -> (updates: [AnimationFrameUpdate], finished: Bool) {
         let clampedDT = min(0.05, max(0.001, dt))
-        elapsedSeconds += clampedDT
-        let progress = min(1.0, elapsedSeconds / durationSeconds)
-        let u = FrameInterpolator.easeOutCubic(progress)
-        let allFinished = progress >= 1.0
+        let allFinished: Bool
+        let u: Double
+        if !active {
+            allFinished = true
+            u = 1.0
+        } else {
+            elapsedSeconds += clampedDT
+            let progress = min(1.0, elapsedSeconds / durationSeconds)
+            u = FrameInterpolator.easeOutCubic(progress)
+            allFinished = progress >= 1.0
+        }
 
         for wid in windows.keys {
             windows[wid]?.interpolate(factor: allFinished ? 1.0 : u)
@@ -274,7 +290,10 @@ public struct StripAnimationEngine: Equatable, Sendable {
                 screenChanged = true
             }
 
-            if screenChanged || (allFinished && w.lastEmittedScreen != screenRect) {
+            let shouldEmit = screenChanged
+                || (allFinished && (w.lastEmittedScreen != screenRect || w.needsFinalCommit))
+
+            if shouldEmit {
                 let posOnly: Bool
                 if let prev = w.lastEmittedScreen {
                     posOnly = abs(prev.width - screenRect.width) <= 0.5
@@ -283,6 +302,7 @@ public struct StripAnimationEngine: Equatable, Sendable {
                     posOnly = w.isPositionOnly
                 }
                 w.lastEmittedScreen = screenRect
+                w.needsFinalCommit = !allFinished
                 windows[wid] = w
                 updates.append(
                     AnimationFrameUpdate(

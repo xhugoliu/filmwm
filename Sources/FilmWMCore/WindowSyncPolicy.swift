@@ -52,9 +52,25 @@ public enum WindowSyncReason: String, Codable, Equatable, Sendable {
         }
     }
 
-    /// Whether settled width-constraint learning is allowed after this sync.
+    /// Whether settled width-constraint learning is allowed after this sync (further gated by
+    /// `usableFrame.width >= StripLayoutEngine.minimumConstraintLearningDisplayWidth` and
+    /// `canLearnWidthConstraint` so narrow/headless displays never poison bounds).
     public var allowsConstraintVerification: Bool {
-        self != .display
+        true
+    }
+
+    /// Delay after final AX writes complete before reading back settled window widths.
+    /// Display reconfiguration uses a longer settle window so apps finish adapting to the new
+    /// display geometry before re-learning constraints cleared by the resolution change.
+    public var constraintVerificationDelay: TimeInterval {
+        switch self {
+        case .display:
+            return 0.75
+        case .startup, .trustGranted:
+            return 0.45
+        case .event, .actionEmpty, .lifecycle, .configReload:
+            return 0.18
+        }
     }
 
     /// Coalesces two overlapping sync requests without ever downgrading urgency.

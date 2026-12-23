@@ -36,6 +36,7 @@ final class WindowController {
     private var pendingJobsInGeneration: Int = 0
     private var jobObservedWidths: [WindowID: Double] = [:]
     private var currentGenerationAllowsVerification: Bool = false
+    private var currentGenerationVerificationDelay: TimeInterval = 0.18
     private var currentGenerationUsableFrame: Rect?
     private var pendingFocusTargetID: WindowID?
     private var verifiedConstraintKeys: Set<String> = []
@@ -384,13 +385,15 @@ final class WindowController {
     private func relayout(
         usableFrame: Rect,
         animated: Bool = true,
-        allowConstraintVerification: Bool = true
+        allowConstraintVerification: Bool = true,
+        verificationDelay: TimeInterval = 0.18
     ) {
         layoutGeneration &+= 1
         let gen = layoutGeneration
         settleCheckWorkItem?.cancel()
         jobObservedWidths.removeAll()
         currentGenerationAllowsVerification = allowConstraintVerification
+        currentGenerationVerificationDelay = verificationDelay
         currentGenerationUsableFrame = usableFrame
 
         let placements = StripLayoutEngine.layout(
@@ -466,7 +469,11 @@ final class WindowController {
         }
 
         if allowConstraintVerification {
-            scheduleSettledConstraintCheck(for: gen, usableFrame: usableFrame, delay: 0.45)
+            scheduleSettledConstraintCheck(
+                for: gen,
+                usableFrame: usableFrame,
+                delay: max(0.45, verificationDelay)
+            )
         }
     }
 
@@ -534,7 +541,11 @@ final class WindowController {
            !jobObservedWidths.isEmpty,
            let usable = currentGenerationUsableFrame
         {
-            scheduleSettledConstraintCheck(for: generation, usableFrame: usable, delay: 0.18)
+            scheduleSettledConstraintCheck(
+                for: generation,
+                usableFrame: usable,
+                delay: currentGenerationVerificationDelay
+            )
         }
     }
 
@@ -568,7 +579,11 @@ final class WindowController {
                 return
             }
             if currentGenerationAllowsVerification, !jobObservedWidths.isEmpty {
-                scheduleSettledConstraintCheck(for: generation, usableFrame: usable, delay: 0.16)
+                scheduleSettledConstraintCheck(
+                    for: generation,
+                    usableFrame: usable,
+                    delay: currentGenerationVerificationDelay
+                )
             }
         }
     }
@@ -694,21 +709,33 @@ final class WindowController {
             else { return }
 
             // Strictly verify only windows that completed a size-verified final AX write on screen.
-            let candidates: [(WindowID, AXElementBox, Double, Double)] = self.lastPlacements.compactMap { wid, placement in
+            // Partially-offscreen visible neighbors may learn `knownMinWidth` (never `knownMaxWidth`)
+            // so apps with hard minimum widths (e.g. Music 980px) never overlap the focused column.
+            let candidates: [(WindowID, AXElementBox, ColumnPlacement, Double)] = self.lastPlacements.compactMap { wid, placement in
                 guard let record = self.liveWindows[wid],
-                      let writeObserved = self.jobObservedWidths[wid],
-                      StripLayoutEngine.canLearnWidthConstraint(placement: placement, usableFrame: usableFrame)
+                      let writeObserved = self.jobObservedWidths[wid]
                 else { return nil }
-                return (wid, record.element, placement.targetFrame.width, writeObserved)
+                let allowMax = StripLayoutEngine.canLearnWidthConstraint(
+                    kind: .maxWidth,
+                    placement: placement,
+                    usableFrame: usableFrame
+                )
+                let allowMin = StripLayoutEngine.canLearnWidthConstraint(
+                    kind: .minWidth,
+                    placement: placement,
+                    usableFrame: usableFrame
+                )
+                guard allowMax || allowMin else { return nil }
+                return (wid, record.element, placement, writeObserved)
             }
             guard !candidates.isEmpty else { return }
 
             self.syncQueue.async { [weak self] in
-                var observations: [(WindowID, Rect, Double, Double)] = []
+                var observations: [(WindowID, Rect, ColumnPlacement, Double)] = []
                 observations.reserveCapacity(candidates.count)
-                for (wid, box, reqW, writeObs) in candidates {
+                for (wid, box, placement, writeObs) in candidates {
                     if let actual = AXBridge.readFrame(of: box.element) {
-                        observations.append((wid, actual, reqW, writeObs))
+                        observations.append((wid, actual, placement, writeObs))
                     }
                 }
                 Task { @MainActor [weak self] in
@@ -718,16 +745,28 @@ final class WindowController {
                           !self.springAnimator.isAnimating
                     else { return }
                     var anyConstraintUpdated = false
-                    for (wid, actual, requestedWidth, writeObserved) in observations {
+                    for (wid, actual, placement, writeObserved) in observations {
                         self.lastAppliedFrames[wid] = actual
                         if abs(actual.width - writeObserved) > 2.5 {
                             continue
                         }
+                        let allowMax = StripLayoutEngine.canLearnWidthConstraint(
+                            kind: .maxWidth,
+                            placement: placement,
+                            usableFrame: usableFrame
+                        )
+                        let allowMin = StripLayoutEngine.canLearnWidthConstraint(
+                            kind: .minWidth,
+                            placement: placement,
+                            usableFrame: usableFrame
+                        )
                         if self.stripState.recordSettledWidth(
                             id: wid,
                             observedWidth: actual.width,
-                            requestedWidth: requestedWidth,
-                            tolerance: 6.0
+                            requestedWidth: placement.targetFrame.width,
+                            tolerance: 6.0,
+                            allowMaxWidthLearning: allowMax,
+                            allowMinWidthLearning: allowMin
                         ) {
                             anyConstraintUpdated = true
                             self.markConstraintsVerified(for: wid)
@@ -1079,10 +1118,14 @@ final class WindowController {
             let shouldAnimate = reason.shouldAnimateRelayout && !displaySizeChanged
             let allowVerification = reason.allowsConstraintVerification
                 && display.usableFrame.width >= StripLayoutEngine.minimumConstraintLearningDisplayWidth
+            let verificationDelay = displaySizeChanged
+                ? max(WindowSyncReason.display.constraintVerificationDelay, reason.constraintVerificationDelay)
+                : reason.constraintVerificationDelay
             relayout(
                 usableFrame: display.usableFrame,
                 animated: shouldAnimate,
-                allowConstraintVerification: allowVerification
+                allowConstraintVerification: allowVerification,
+                verificationDelay: verificationDelay
             )
         }
     }
