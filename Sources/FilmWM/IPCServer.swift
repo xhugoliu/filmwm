@@ -6,8 +6,13 @@ import FilmWMCore
 final class IPCServer: @unchecked Sendable {
     private let socketPath: String
     private let queue = DispatchQueue(label: "io.github.filmwm.ipc", qos: .userInitiated)
+    private let clientQueue = DispatchQueue(
+        label: "io.github.filmwm.ipc.client",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
     private let handler: @Sendable (IPCRequest) async -> IPCResponse
-    private var listenFD: Int32 = -1
+    private let lock = NSLock()
     private var acceptSource: DispatchSourceRead?
 
     init(
@@ -23,6 +28,8 @@ final class IPCServer: @unchecked Sendable {
     }
 
     func start() throws {
+        stop()
+
         let parentDir = (socketPath as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
 
@@ -68,61 +75,69 @@ final class IPCServer: @unchecked Sendable {
             throw POSIXError(.init(rawValue: err) ?? .EIO)
         }
 
-        listenFD = fd
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-        source.setEventHandler { [weak self] in
-            self?.acceptPendingClient()
+        source.setEventHandler { [weak self, fd] in
+            self?.acceptPendingClient(listenFD: fd)
         }
         source.setCancelHandler { [fd] in
             close(fd)
         }
+
+        lock.lock()
         acceptSource = source
+        lock.unlock()
+
         source.resume()
         Log.info("IPC server listening on \(socketPath)")
     }
 
     func stop() {
-        acceptSource?.cancel()
+        lock.lock()
+        let source = acceptSource
         acceptSource = nil
-        listenFD = -1
+        lock.unlock()
+
+        guard let source else { return }
+        source.cancel()
         unlink(socketPath)
     }
 
-    private func acceptPendingClient() {
-        guard listenFD >= 0 else { return }
+    private func acceptPendingClient(listenFD: Int32) {
         let clientFD = accept(listenFD, nil, nil)
         guard clientFD >= 0 else { return }
 
         var noSigPipe: Int32 = 1
         setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        let clientQueue = self.clientQueue
         let handler = self.handler
-        Task.detached(priority: .userInitiated) {
-            await Self.handleClient(fd: clientFD, handler: handler)
-        }
-    }
+        clientQueue.async {
+            guard let requestData = Self.readLineData(from: clientFD, maxBytes: 65_536) else {
+                close(clientFD)
+                return
+            }
 
-    private static func handleClient(
-        fd: Int32,
-        handler: @Sendable (IPCRequest) async -> IPCResponse
-    ) async {
-        defer { close(fd) }
+            Task(priority: .userInitiated) {
+                let response: IPCResponse
+                do {
+                    let request = try JSONDecoder().decode(IPCRequest.self, from: requestData)
+                    response = await handler(request)
+                } catch {
+                    response = IPCResponse(ok: false, message: "Invalid IPC request: \(error.localizedDescription)")
+                }
 
-        guard let requestData = readLineData(from: fd, maxBytes: 65_536) else {
-            return
-        }
-
-        let response: IPCResponse
-        do {
-            let request = try JSONDecoder().decode(IPCRequest.self, from: requestData)
-            response = await handler(request)
-        } catch {
-            response = IPCResponse(ok: false, message: "Invalid IPC request: \(error.localizedDescription)")
-        }
-
-        if var encoded = try? JSONEncoder().encode(response) {
-            encoded.append(0x0A) // newline
-            writeAll(encoded, to: fd)
+                clientQueue.async {
+                    defer { close(clientFD) }
+                    if var encoded = try? JSONEncoder().encode(response) {
+                        encoded.append(0x0A) // newline
+                        Self.writeAll(encoded, to: clientFD)
+                    }
+                }
+            }
         }
     }
 
@@ -131,7 +146,11 @@ final class IPCServer: @unchecked Sendable {
         var chunk = [UInt8](repeating: 0, count: 1024)
         while buffer.count < maxBytes {
             let count = read(fd, &chunk, chunk.count)
-            if count <= 0 { break }
+            if count < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if count == 0 { break }
             buffer.append(contentsOf: chunk[0..<count])
             if let newlineIdx = buffer.firstIndex(of: 0x0A) {
                 return buffer[..<newlineIdx]
@@ -146,7 +165,11 @@ final class IPCServer: @unchecked Sendable {
             var offset = 0
             while offset < data.count {
                 let written = write(fd, base.advanced(by: offset), data.count - offset)
-                if written <= 0 { break }
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if written == 0 { break }
                 offset += written
             }
         }

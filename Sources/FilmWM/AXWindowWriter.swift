@@ -40,8 +40,23 @@ final class AXWindowWriter: @unchecked Sendable {
     private var pendingByWindow: [WindowID: WriteJob] = [:]
     private var scheduledPIDs: Set<pid_t> = []
     private var enhancedSuppressedPIDs: Set<pid_t> = []
+    private var pendingReassertByPID: [pid_t: (token: UInt64, item: DispatchWorkItem)] = [:]
+    private var nextReassertToken: UInt64 = 0
+    private var isShutDown: Bool = false
+    private var _onJobCompleted: (@Sendable (UInt64, WindowID, Rect, Rect?, Bool) -> Void)?
 
-    var onJobCompleted: (@Sendable (UInt64, WindowID, Rect, Rect?, Bool) -> Void)?
+    var onJobCompleted: (@Sendable (UInt64, WindowID, Rect, Rect?, Bool) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onJobCompleted
+        }
+        set {
+            lock.lock()
+            _onJobCompleted = newValue
+            lock.unlock()
+        }
+    }
 
     /// Persistently disables `AXEnhancedUserInterface` for managed tiling PIDs so Chromium/Electron/AppKit
     /// apps never stall for 30-40ms on Frame 1 or double-animate AXPosition calls.
@@ -50,6 +65,10 @@ final class AXWindowWriter: @unchecked Sendable {
         var toDisable: [(pid_t, DispatchQueue)] = []
 
         lock.lock()
+        guard !isShutDown else {
+            lock.unlock()
+            return
+        }
         for pid in pids {
             let queue: DispatchQueue
             if let existing = queuesByPID[pid] {
@@ -87,6 +106,10 @@ final class AXWindowWriter: @unchecked Sendable {
         var targets: [(pid_t, DispatchQueue)] = []
 
         lock.lock()
+        guard !isShutDown else {
+            lock.unlock()
+            return
+        }
         for pid in pids {
             let queue: DispatchQueue
             if let existing = queuesByPID[pid] {
@@ -111,11 +134,33 @@ final class AXWindowWriter: @unchecked Sendable {
     }
 
     /// Re-asserts `AXEnhancedUserInterface = false` immediately and again after activation settles.
+    /// Cancellable per PID so terminated apps or daemon shutdown never resurrect stale PID queues.
     func reassertEnhancedUISuppressed(for pid: pid_t) {
-        forceDisableEnhancedUI(for: [pid])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            self?.forceDisableEnhancedUI(for: [pid])
+        lock.lock()
+        guard !isShutDown else {
+            lock.unlock()
+            return
         }
+        pendingReassertByPID.removeValue(forKey: pid)?.item.cancel()
+        nextReassertToken &+= 1
+        let token = nextReassertToken
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let isCurrent = self.pendingReassertByPID[pid]?.token == token
+            if isCurrent {
+                self.pendingReassertByPID.removeValue(forKey: pid)
+            }
+            let shutDown = self.isShutDown
+            self.lock.unlock()
+            guard isCurrent, !shutDown else { return }
+            self.forceDisableEnhancedUI(for: [pid])
+        }
+        pendingReassertByPID[pid] = (token, item)
+        lock.unlock()
+
+        forceDisableEnhancedUI(for: [pid])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: item)
     }
 
     /// Restores `AXEnhancedUserInterface` for all PIDs suppressed by FilmWM (called on shutdown).
@@ -249,6 +294,7 @@ final class AXWindowWriter: @unchecked Sendable {
 
     func removePID(_ pid: pid_t) {
         lock.lock()
+        pendingReassertByPID.removeValue(forKey: pid)?.item.cancel()
         pendingByWindow = pendingByWindow.filter { $0.value.pid != pid }
         queuesByPID.removeValue(forKey: pid)
         scheduledPIDs.remove(pid)
@@ -259,10 +305,18 @@ final class AXWindowWriter: @unchecked Sendable {
     /// Cancels all queued (not-yet-started) writes, restores any suppressed Enhanced UI flags,
     /// and waits briefly for active per-PID queues to drain.
     func cancelAllAndDrain() {
+        lock.lock()
+        isShutDown = true
+        for (_, pending) in pendingReassertByPID {
+            pending.item.cancel()
+        }
+        pendingReassertByPID.removeAll()
+        pendingByWindow.removeAll()
+        lock.unlock()
+
         restoreAllEnhancedUI()
 
         lock.lock()
-        pendingByWindow.removeAll()
         let queues = Array(queuesByPID.values)
         lock.unlock()
 

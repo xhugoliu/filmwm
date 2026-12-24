@@ -7,7 +7,6 @@ import FilmWMCore
 final class ConfigWatcher {
     let configPath: String
     private let directoryPath: String
-    private var directoryFD: Int32 = -1
     private var source: DispatchSourceFileSystemObject?
     private var debounceWorkItem: DispatchWorkItem?
     private var lastLoadedContent: String?
@@ -20,10 +19,8 @@ final class ConfigWatcher {
     }
 
     deinit {
+        // `DispatchSource`'s cancel handler is the sole owner of `close(fd)`, preventing double-close.
         source?.cancel()
-        if directoryFD >= 0 {
-            close(directoryFD)
-        }
     }
 
     func loadInitialOrDefault() -> FilmWMConfig {
@@ -56,7 +53,6 @@ final class ConfigWatcher {
             Log.warn("Unable to watch config directory \(directoryPath) (errno \(errno))")
             return
         }
-        directoryFD = fd
 
         let src = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
@@ -79,7 +75,6 @@ final class ConfigWatcher {
         if let src = source {
             src.cancel()
             source = nil
-            directoryFD = -1
         }
     }
 

@@ -167,4 +167,38 @@ struct RetainedObservationTests {
         #expect(weakObject == nil)
         #expect(activeAtDeinit == 0)
     }
+
+    @Test("Overwriting a dictionary slot invalidates the replaced target before releasing it")
+    func overwritingSlotInvalidatesPreviousTargetBeforeDeinit() {
+        var order: [String] = []
+        weak var firstWeak: MockTarget?
+        weak var secondWeak: MockTarget?
+
+        var table: [Int: RetainedObservation<MockTarget>] = [:]
+        do {
+            let first = MockTarget { order.append("first.deinit") }
+            firstWeak = first
+            table[42] = RetainedObservation(target: first) {
+                order.append("first.invalidate")
+                #expect(firstWeak != nil)
+            }
+        }
+
+        do {
+            let second = MockTarget { order.append("second.deinit") }
+            secondWeak = second
+            table[42] = RetainedObservation(target: second) {
+                order.append("second.invalidate")
+                #expect(secondWeak != nil)
+            }
+        }
+
+        #expect(firstWeak == nil)
+        #expect(secondWeak != nil)
+        #expect(order == ["first.invalidate", "first.deinit"])
+
+        table.removeAll()
+        #expect(secondWeak == nil)
+        #expect(order == ["first.invalidate", "first.deinit", "second.invalidate", "second.deinit"])
+    }
 }

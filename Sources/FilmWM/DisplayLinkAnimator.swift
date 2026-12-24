@@ -3,17 +3,61 @@ import Foundation
 import FilmWMCore
 import QuartzCore
 
+/// Weak trampoline target for `CADisplayLink` so the display link never forms a retain cycle
+/// with `DisplayLinkAnimator`.
+@MainActor
+private final class DisplayLinkTargetProxy: NSObject {
+    private weak var owner: DisplayLinkAnimator?
+
+    init(owner: DisplayLinkAnimator) {
+        self.owner = owner
+    }
+
+    @objc func handleTick(_ link: CADisplayLink) {
+        if let owner {
+            owner.handleDisplayLink(link)
+        } else {
+            link.invalidate()
+        }
+    }
+}
+
+/// RAII owner of active VSync clock resources (`CADisplayLink`, fallback `Timer`, and App Nap
+/// `.latencyCritical` activity token) so they are always torn down even if `stop()` is skipped.
+private final class DisplayLinkClockResources {
+    var displayLink: CADisplayLink?
+    var fallbackTimer: Timer?
+    var latencyActivity: NSObjectProtocol?
+
+    var isActive: Bool {
+        displayLink != nil || fallbackTimer != nil
+    }
+
+    func invalidate() {
+        displayLink?.invalidate()
+        displayLink = nil
+        fallbackTimer?.invalidate()
+        fallbackTimer = nil
+        if let activity = latencyActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            latencyActivity = nil
+        }
+    }
+
+    deinit {
+        invalidate()
+    }
+}
+
 /// Display-refresh-synced (VSync) rigid-strip animation driver backed by AppKit's `CADisplayLink`.
 /// - Holds a `.latencyCritical` ProcessInfo activity only while animating so macOS App Nap never
 ///   throttles `.accessory` background ticks (eliminates 30ms jitter spikes).
 /// - Steps using exact compositor `link.targetTimestamp` intervals (rock-steady 16.67ms at 60Hz / 8.33ms at 120Hz).
 /// - Stops the display link and ends the activity the instant motion settles (0% idle CPU).
 @MainActor
-final class DisplayLinkAnimator: NSObject {
+final class DisplayLinkAnimator {
     private var engine = StripAnimationEngine(durationMs: 200)
-    private var displayLink: CADisplayLink?
-    private var fallbackTimer: Timer?
-    private var latencyActivity: NSObjectProtocol?
+    private let clockResources = DisplayLinkClockResources()
     private var lastTargetTimestamp: CFTimeInterval = 0
     private var activeGeneration: UInt64 = 0
     private var batchInFlight: Bool = false
@@ -83,11 +127,11 @@ final class DisplayLinkAnimator: NSObject {
     }
 
     private func startClockIfNeeded() {
-        guard displayLink == nil && fallbackTimer == nil else { return }
+        guard !clockResources.isActive else { return }
 
         // Prevent macOS App Nap / timer coalescing on background .accessory apps during animation.
-        if latencyActivity == nil {
-            latencyActivity = ProcessInfo.processInfo.beginActivity(
+        if clockResources.latencyActivity == nil {
+            clockResources.latencyActivity = ProcessInfo.processInfo.beginActivity(
                 options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
                 reason: "FilmWM VSync window animation"
             )
@@ -95,9 +139,10 @@ final class DisplayLinkAnimator: NSObject {
 
         lastTargetTimestamp = 0
         if let screen = NSScreen.main ?? NSScreen.screens.first {
-            let link = screen.displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+            let proxy = DisplayLinkTargetProxy(owner: self)
+            let link = screen.displayLink(target: proxy, selector: #selector(DisplayLinkTargetProxy.handleTick(_:)))
             link.add(to: .main, forMode: .common)
-            displayLink = link
+            clockResources.displayLink = link
         } else {
             let interval = nominalFrameDuration()
             let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
@@ -106,23 +151,16 @@ final class DisplayLinkAnimator: NSObject {
                 }
             }
             RunLoop.main.add(timer, forMode: .common)
-            fallbackTimer = timer
+            clockResources.fallbackTimer = timer
         }
     }
 
     private func stopClock() {
-        displayLink?.invalidate()
-        displayLink = nil
-        fallbackTimer?.invalidate()
-        fallbackTimer = nil
+        clockResources.invalidate()
         lastTargetTimestamp = 0
-        if let activity = latencyActivity {
-            ProcessInfo.processInfo.endActivity(activity)
-            latencyActivity = nil
-        }
     }
 
-    @objc private func handleDisplayLink(_ link: CADisplayLink) {
+    fileprivate func handleDisplayLink(_ link: CADisplayLink) {
         let targetTS = link.targetTimestamp
         let nominal = nominalFrameDuration()
         let dt: Double

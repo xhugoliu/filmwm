@@ -3,6 +3,66 @@ import ApplicationServices
 import Foundation
 import FilmWMCore
 
+/// RAII owner of a per-PID `AXObserver` registered on the main run loop.
+/// Keeps the callback `refcon` bound to this box and guarantees full notification removal plus
+/// `CFRunLoopSource` detachment and invalidation on both explicit `invalidate()` and `deinit`.
+private final class AXAppObserver {
+    private static let monitoredNotifications: [String] = [
+        kAXWindowCreatedNotification,
+        kAXUIElementDestroyedNotification,
+        kAXFocusedWindowChangedNotification,
+        kAXMainWindowChangedNotification,
+        kAXWindowMiniaturizedNotification,
+        kAXWindowDeminiaturizedNotification,
+    ]
+
+    private let appElement: AXUIElement
+    private var observer: AXObserver?
+    private var onNotification: (@MainActor (String) -> Void)?
+
+    init?(pid: pid_t, onNotification: @escaping @MainActor (String) -> Void) {
+        self.appElement = AXUIElementCreateApplication(pid)
+        self.onNotification = onNotification
+
+        var created: AXObserver?
+        let callback: AXObserverCallback = { _, _, notification, refcon in
+            guard let refcon else { return }
+            let handler = Unmanaged<AXAppObserver>.fromOpaque(refcon).takeUnretainedValue().onNotification
+            let notifName = notification as String
+            MainActor.assumeIsolated {
+                handler?(notifName)
+            }
+        }
+
+        guard AXObserverCreate(pid, callback, &created) == .success, let obs = created else {
+            return nil
+        }
+        self.observer = obs
+
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        for notif in Self.monitoredNotifications {
+            AXObserverAddNotification(obs, appElement, notif as CFString, refcon)
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+    }
+
+    func invalidate() {
+        guard let obs = observer else { return }
+        observer = nil
+        onNotification = nil
+        for notif in Self.monitoredNotifications {
+            _ = AXObserverRemoveNotification(obs, appElement, notif as CFString)
+        }
+        let source = AXObserverGetRunLoopSource(obs)
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .defaultMode)
+        CFRunLoopSourceInvalidate(source)
+    }
+
+    deinit {
+        invalidate()
+    }
+}
+
 @MainActor
 final class WindowController {
     private var config: FilmWMConfig
@@ -21,7 +81,7 @@ final class WindowController {
     private var liveWindows: [WindowID: LiveWindowRecord] = [:]
     private var lastPlacements: [WindowID: ColumnPlacement] = [:]
     private var floatingWindowIDs: Set<WindowID> = []
-    private var observersByPID: [pid_t: AXObserver] = [:]
+    private var observersByPID: [pid_t: AXAppObserver] = [:]
     private var policyObservationsByPID: [pid_t: RetainedObservation<NSRunningApplication>] = [:]
 
     private var syncDebounceWorkItem: DispatchWorkItem?
@@ -29,7 +89,7 @@ final class WindowController {
     private var scheduledSyncReason: WindowSyncReason?
     private var settleCheckWorkItem: DispatchWorkItem?
     private var statePersistWorkItem: DispatchWorkItem?
-    private var trustPollTimer: Timer?
+    private var trustPollObservation: RetainedObservation<Timer>?
     private var suppressedExternalFocusUntil: Date = .distantPast
     private var lastAppliedFrames: [WindowID: Rect] = [:]
     private var layoutGeneration: UInt64 = 0
@@ -50,7 +110,7 @@ final class WindowController {
     init(configPath: String, statePath: String = FilmWMPaths.stateFilePath()) {
         self.config = FilmWMConfig()
         self.stateStore = StateStore(statePath: statePath)
-        var holder: WindowController?
+        weak var holder: WindowController?
         self.configWatcher = ConfigWatcher(configPath: configPath) { newConfig in
             holder?.applyConfig(newConfig)
         }
@@ -117,8 +177,8 @@ final class WindowController {
         statePersistWorkItem = nil
         pendingFocusTargetID = nil
         pendingPostSettleProbeID = nil
-        trustPollTimer?.invalidate()
-        trustPollTimer = nil
+        trustPollObservation?.invalidate()
+        trustPollObservation = nil
         springAnimator.stop()
         hotkeyManager?.stop()
         hotkeyManager = nil
@@ -128,11 +188,7 @@ final class WindowController {
         writer.cancelAllAndDrain()
         _ = rescueAllWindows(synchronous: true)
         for (_, observer) in observersByPID {
-            CFRunLoopRemoveSource(
-                CFRunLoopGetMain(),
-                AXObserverGetRunLoopSource(observer),
-                .defaultMode
-            )
+            observer.invalidate()
         }
         observersByPID.removeAll()
         for (_, observation) in policyObservationsByPID {
@@ -144,18 +200,21 @@ final class WindowController {
     }
 
     private func startTrustPolling() {
-        trustPollTimer?.invalidate()
-        trustPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        trustPollObservation?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if AXBridge.isAccessibilityTrusted(prompt: false) {
-                    self.trustPollTimer?.invalidate()
-                    self.trustPollTimer = nil
+                    self.trustPollObservation?.invalidate()
+                    self.trustPollObservation = nil
                     Log.info("Accessibility permission granted; activating window management.")
                     self.attachObserversToRunningApps()
                     self.syncAllWindows(reason: .trustGranted)
                 }
             }
+        }
+        trustPollObservation = RetainedObservation(target: timer) {
+            timer.invalidate()
         }
     }
 
@@ -1390,42 +1449,16 @@ final class WindowController {
 
     private func attachObserver(for pid: pid_t) {
         guard observersByPID[pid] == nil else { return }
-
-        var observer: AXObserver?
-        let callback: AXObserverCallback = { _, _, notification, refcon in
-            guard let refcon else { return }
-            let controller = Unmanaged<WindowController>.fromOpaque(refcon).takeUnretainedValue()
-            let notifName = notification as String
-            MainActor.assumeIsolated {
-                controller.handleAXNotification(notifName)
-            }
-        }
-
-        guard AXObserverCreate(pid, callback, &observer) == .success, let obs = observer else {
+        guard let observer = AXAppObserver(pid: pid, onNotification: { [weak self] notifName in
+            self?.handleAXNotification(notifName)
+        }) else {
             return
         }
-
-        let appElement = AXUIElementCreateApplication(pid)
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
-        let notifications = [
-            kAXWindowCreatedNotification,
-            kAXUIElementDestroyedNotification,
-            kAXFocusedWindowChangedNotification,
-            kAXMainWindowChangedNotification,
-            kAXWindowMiniaturizedNotification,
-            kAXWindowDeminiaturizedNotification,
-        ]
-        for notif in notifications {
-            AXObserverAddNotification(obs, appElement, notif as CFString, refcon)
-        }
-
-        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
-        observersByPID[pid] = obs
+        observersByPID[pid] = observer
     }
 
     private func detachAXObserver(for pid: pid_t) {
-        guard let obs = observersByPID.removeValue(forKey: pid) else { return }
-        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+        observersByPID.removeValue(forKey: pid)?.invalidate()
     }
 
     private func detachAllObservations(for pid: pid_t) {
