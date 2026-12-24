@@ -149,3 +149,18 @@ This document records every non-obvious macOS Accessibility (`AXUIElement`), Ele
   - Trigger an immediate non-deferred `.lifecycle` sync when a managed app's `activationPolicy` leaves `.regular` (and never let overlapping `.event` syncs downgrade `.lifecycle` priority).
   - Always schedule a quiet off-main-thread post-transition reconciliation sync (~360ms+) after `handleAppActivated` fast-path switches and `didDeactivateApplicationNotification` so `.regular`-staying apps that hide via delayed `orderOut` also collapse automatically.
   - Prune inactive/non-`.regular` managed columns via zero-IPC `NSRunningApplication` checks before hotkey focus actions (`perform`) and guard `focusTargetWindow` so FilmWM never activates a hidden tray process.
+
+---
+
+## 14. Unretained `NSRunningApplication` KVO Crashes AppKit (`_hasASN:` `SIGSEGV`)
+
+- **Symptom**:
+  - `FilmWM` intermittently crashes with `EXC_BAD_ACCESS` (`SIGSEGV`) on the main thread inside AppKit's `runningApplicationNotificationCallback` → `-[NSConcreteHashTable countByEnumeratingWithState:objects:count:]` → `objc_msgSend(..., "_hasASN:")`, either right after login/startup or seconds after a tray app (e.g. Clash Verge) opens/closes a window.
+  - Unified log prints `(AppKit) The object <private> is being deallocated while observers are still registered with it. A crash in the future is likely.` immediately prior to the crash.
+- **Measured Root Cause**:
+  - Swift's `NSKeyValueObservation` holds only a **weak** reference to the observed object.
+  - `NSRunningApplication` instances delivered in `NSWorkspace` notification `userInfo` (e.g. `didActivateApplicationNotification`) or superseded `NSWorkspace.shared.runningApplications` snapshots are transient (`NSRunningApplication(processIdentifier:)` returns distinct objects).
+  - Storing only `NSKeyValueObservation` in `policyObservationsByPID` allows the temporary `NSRunningApplication` to deallocate while KVO on `\.activationPolicy` is still registered, leaving a dangling pointer in AppKit's internal LaunchServices notification hash table.
+- **Required Invariant**:
+  - Always wrap `NSRunningApplication` KVO in `RetainedObservation<NSRunningApplication>`, which strongly retains `target: NSRunningApplication` and guarantees `observation.invalidate()` executes **before** releasing `target` (both on explicit `invalidate()` and in `deinit`).
+  - Prune terminated / no-longer-running PIDs from `policyObservationsByPID` and `observersByPID` during `handleAppTerminated`, `handleAppDeactivated`, `ensureAppObserved`, and `syncAllWindows`, and guard `handleAppActivationPolicyChanged` against stale callbacks for already-detached PIDs.

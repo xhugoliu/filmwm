@@ -22,7 +22,7 @@ final class WindowController {
     private var lastPlacements: [WindowID: ColumnPlacement] = [:]
     private var floatingWindowIDs: Set<WindowID> = []
     private var observersByPID: [pid_t: AXObserver] = [:]
-    private var policyObservationsByPID: [pid_t: NSKeyValueObservation] = [:]
+    private var policyObservationsByPID: [pid_t: RetainedObservation<NSRunningApplication>] = [:]
 
     private var syncDebounceWorkItem: DispatchWorkItem?
     private var postTransitionSyncWorkItem: DispatchWorkItem?
@@ -879,7 +879,10 @@ final class WindowController {
         isSyncInFlight = true
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        let apps: [AppSnapshot] = NSWorkspace.shared.runningApplications.compactMap { app in
+        let runningApps = NSWorkspace.shared.runningApplications
+        pruneTerminatedObservations(livePIDs: Set(runningApps.map(\.processIdentifier)))
+
+        let apps: [AppSnapshot] = runningApps.compactMap { app in
             guard app.activationPolicy == .regular,
                   !app.isHidden,
                   app.processIdentifier != ownPID
@@ -1286,7 +1289,13 @@ final class WindowController {
         let pid = app.processIdentifier
         guard hasManagedWindows(for: pid) else { return }
 
-        if app.isTerminated || app.isHidden || app.activationPolicy != .regular {
+        if app.isTerminated {
+            detachAllObservations(for: pid)
+            writer.removePID(pid)
+            syncAllWindows(reason: .lifecycle)
+            return
+        }
+        if app.isHidden || app.activationPolicy != .regular {
             detachAXObserver(for: pid)
             syncAllWindows(reason: .lifecycle)
             return
@@ -1319,6 +1328,10 @@ final class WindowController {
               !app.isTerminated
         else { return }
 
+        if let existing = policyObservationsByPID[pid], existing.target.isTerminated {
+            detachAllObservations(for: pid)
+        }
+
         if policyObservationsByPID[pid] == nil {
             let observation = app.observe(\.activationPolicy, options: [.old, .new]) { [weak self] observedApp, change in
                 let newPolicy = change.newValue ?? observedApp.activationPolicy
@@ -1329,7 +1342,9 @@ final class WindowController {
                     self?.handleAppActivationPolicyChanged(pid: pid, newPolicy: newPolicy)
                 }
             }
-            policyObservationsByPID[pid] = observation
+            policyObservationsByPID[pid] = RetainedObservation(target: app) {
+                observation.invalidate()
+            }
         }
 
         if app.activationPolicy == .regular {
@@ -1337,10 +1352,30 @@ final class WindowController {
         }
     }
 
+    private func pruneTerminatedObservations(livePIDs: Set<pid_t>) {
+        let stalePolicyPIDs = policyObservationsByPID.compactMap { pid, entry in
+            (entry.target.isTerminated || !livePIDs.contains(pid)) ? pid : nil
+        }
+        for pid in stalePolicyPIDs {
+            detachAllObservations(for: pid)
+            writer.removePID(pid)
+        }
+
+        let staleAXPIDs = observersByPID.keys.filter { !livePIDs.contains($0) }
+        for pid in staleAXPIDs {
+            detachAXObserver(for: pid)
+            writer.removePID(pid)
+        }
+    }
+
     private func handleAppActivationPolicyChanged(
         pid: pid_t,
         newPolicy: NSApplication.ActivationPolicy
     ) {
+        guard let entry = policyObservationsByPID[pid], !entry.target.isTerminated else {
+            detachAllObservations(for: pid)
+            return
+        }
         if newPolicy == .regular {
             attachObserver(for: pid)
             scheduleSync(delay: 0.06, reason: .lifecycle)

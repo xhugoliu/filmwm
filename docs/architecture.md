@@ -21,6 +21,7 @@ FilmWMCore (pure Swift, Foundation only — 100% unit-testable)
 | `StripLayoutEngine.swift` | `StripState` (ordered columns, focus, wrap-around, preset cycling, min/max width constraint learning) + `StripLayoutEngine` (centered strip solver, 1px edge parking, offscreen `rescueFrame`). |
 | `StripPersistence.swift` | `PersistedStripSnapshot` + `StripSessionMemory` (exact `WindowID` / `(bundleID, title)` / `bundleID` startup restoration and neighbor-anchored departed-slot memory for restarted/unhidden apps). |
 | `WindowSyncPolicy.swift` | `WindowSyncReason` priority merging, animation deferral rules, and post-transition reconciliation delay math. |
+| `RetainedObservation.swift` | `RetainedObservation<Target>` lifetime guard that strongly retains observed objects and always invalidates tokens before releasing the target. |
 | `LayoutAnimator.swift` | `InstantLayoutAnimator` + `StripAnimationEngine` (finite-duration `easeOutCubic` rigid-strip logical interpolator with per-frame parking clamp and wrap-around entry). |
 | `IPCProtocol.swift` | `Codable` newline-delimited JSON request/response models shared by daemon and CLI. |
 
