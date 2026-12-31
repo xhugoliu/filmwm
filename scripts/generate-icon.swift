@@ -4,7 +4,8 @@ import CoreGraphics
 import Foundation
 
 // Generates FilmWM's official macOS AppIcon.icns (and 512px PNG preview) using pure CoreGraphics.
-// Design: Light porcelain squircle + floating matte-graphite 5-hole filmstrip + centered macOS traffic lights.
+// Design: Light porcelain squircle + full-bleed 3D cylindrical matte-graphite filmstrip
+// + equal-height #EEEEEE frames + 35mm rectangular sprockets with centered macOS traffic lights.
 
 let args = Array(CommandLine.arguments.dropFirst())
 let rootDir = args.first ?? FileManager.default.currentDirectoryPath
@@ -52,69 +53,6 @@ func macOSSquirclePath(in rect: CGRect) -> CGPath {
     return path
 }
 
-func roundedRectPath(_ rect: CGRect, radius: CGFloat) -> CGPath {
-    CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
-}
-
-/// Filmstrip silhouette with straight top/bottom rails and clean geometric serrated left/right edges.
-func serratedFilmstripPath(
-    in rect: CGRect,
-    notches: Int = 7,
-    depth: CGFloat = 26,
-    tipRadius: CGFloat = 7,
-    cornerRadius: CGFloat = 10
-) -> CGPath {
-    let minX = rect.minX
-    let maxX = rect.maxX
-    let minY = rect.minY
-    let maxY = rect.maxY
-    let step = rect.height / CGFloat(notches)
-
-    // Build ordered polygon vertices clockwise starting from top-left (Y-up coordinate space).
-    var pts: [(CGPoint, CGFloat)] = []
-
-    // Top edge: top-left -> top-right
-    pts.append((CGPoint(x: minX, y: maxY), cornerRadius))
-    pts.append((CGPoint(x: maxX, y: maxY), cornerRadius))
-
-    // Right serrated edge: top -> bottom
-    for i in 0..<notches {
-        let valleyY = maxY - (CGFloat(i) + 0.5) * step
-        pts.append((CGPoint(x: maxX - depth, y: valleyY), tipRadius))
-        if i < notches - 1 {
-            let peakY = maxY - CGFloat(i + 1) * step
-            pts.append((CGPoint(x: maxX, y: peakY), tipRadius))
-        }
-    }
-
-    // Bottom edge: bottom-right -> bottom-left
-    pts.append((CGPoint(x: maxX, y: minY), cornerRadius))
-    pts.append((CGPoint(x: minX, y: minY), cornerRadius))
-
-    // Left serrated edge: bottom -> top
-    for i in 0..<notches {
-        let valleyY = minY + (CGFloat(i) + 0.5) * step
-        pts.append((CGPoint(x: minX + depth, y: valleyY), tipRadius))
-        if i < notches - 1 {
-            let peakY = minY + CGFloat(i + 1) * step
-            pts.append((CGPoint(x: minX, y: peakY), tipRadius))
-        }
-    }
-
-    let path = CGMutablePath()
-    let count = pts.count
-    // Start at midpoint of the top edge so every vertex gets cleanly filleted via addArc.
-    let startMid = CGPoint(x: (pts[0].0.x + pts[1].0.x) / 2.0, y: (pts[0].0.y + pts[1].0.y) / 2.0)
-    path.move(to: startMid)
-    for idx in 1...count {
-        let curr = pts[idx % count]
-        let next = pts[(idx + 1) % count]
-        path.addArc(tangent1End: curr.0, tangent2End: next.0, radius: curr.1)
-    }
-    path.closeSubpath()
-    return path
-}
-
 func fillLinearGradient(in ctx: CGContext, rect: CGRect, top: CGColor, bottom: CGColor) {
     let cs = CGColorSpace(name: CGColorSpace.sRGB)!
     let grad = CGGradient(colorsSpace: cs, colors: [top, bottom] as CFArray, locations: [0.0, 1.0])!
@@ -126,80 +64,124 @@ func fillLinearGradient(in ctx: CGContext, rect: CGRect, top: CGColor, bottom: C
     )
 }
 
+/// Samples a rounded rectangle in local filmstrip space `(u, v)` into densely spaced points
+/// so smooth 3D cylindrical projection preserves crisp, facet-free curves.
+func sampleRoundedRect(uMin: CGFloat, uMax: CGFloat, vMin: CGFloat, vMax: CGFloat, radius: CGFloat) -> [CGPoint] {
+    let r = min(radius, (uMax - uMin) / 2.0, (vMax - vMin) / 2.0)
+    var pts: [CGPoint] = []
+    let arcSteps = 14
+    let edgeStep: CGFloat = 8.0
+
+    func addLine(_ a: CGPoint, _ b: CGPoint) {
+        let dist = hypot(b.x - a.x, b.y - a.y)
+        let n = max(1, Int(ceil(dist / edgeStep)))
+        for i in 1...n {
+            let t = CGFloat(i) / CGFloat(n)
+            pts.append(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
+        }
+    }
+
+    func addArc(center: CGPoint, startAngle: CGFloat, endAngle: CGFloat) {
+        for i in 1...arcSteps {
+            let t = CGFloat(i) / CGFloat(arcSteps)
+            let ang = startAngle + (endAngle - startAngle) * t
+            pts.append(CGPoint(x: center.x + r * cos(ang), y: center.y + r * sin(ang)))
+        }
+    }
+
+    let p0 = CGPoint(x: uMin + r, y: vMax)
+    pts.append(p0)
+    addLine(p0, CGPoint(x: uMax - r, y: vMax))
+    addArc(center: CGPoint(x: uMax - r, y: vMax - r), startAngle: .pi / 2, endAngle: 0)
+    addLine(CGPoint(x: uMax, y: vMax - r), CGPoint(x: uMax, y: vMin + r))
+    addArc(center: CGPoint(x: uMax - r, y: vMin + r), startAngle: 0, endAngle: -.pi / 2)
+    addLine(CGPoint(x: uMax - r, y: vMin), CGPoint(x: uMin + r, y: vMin))
+    addArc(center: CGPoint(x: uMin + r, y: vMin + r), startAngle: -.pi / 2, endAngle: -.pi)
+    addLine(CGPoint(x: uMin, y: vMin + r), CGPoint(x: uMin, y: vMax - r))
+    addArc(center: CGPoint(x: uMin + r, y: vMax - r), startAngle: .pi, endAngle: .pi / 2)
+    return pts
+}
+
+/// Projects strip-local `(u, v)` coordinates onto a gentle 3D vertical cylinder facing the viewer.
+func cylinderWarp(_ u: CGFloat, _ v: CGFloat) -> CGPoint {
+    let radius: CGFloat = 760.0
+    let cameraZ: CGFloat = 1520.0
+    let phi = max(-.pi * 0.44, min(.pi * 0.44, u / radius))
+    let x3 = radius * sin(phi)
+    let z3 = radius * (1.0 - cos(phi))
+    let persp = cameraZ / (cameraZ + z3 * 1.10)
+    let sx = 512.0 + x3 * persp * 1.14
+    let sy = 512.0 + v * persp * 1.04 - z3 * 0.08
+    return CGPoint(x: sx, y: sy)
+}
+
+func makeWarpedPath(points: [CGPoint]) -> CGPath {
+    let path = CGMutablePath()
+    for (idx, pt) in points.enumerated() {
+        let wp = cylinderWarp(pt.x, pt.y)
+        if idx == 0 {
+            path.move(to: wp)
+        } else {
+            path.addLine(to: wp)
+        }
+    }
+    path.closeSubpath()
+    return path
+}
+
+func makeWarpedStripPath(uMin: CGFloat, uMax: CGFloat, halfH: CGFloat) -> CGPath {
+    let steps = 160
+    let path = CGMutablePath()
+    for i in 0...steps {
+        let u = uMin + (uMax - uMin) * CGFloat(i) / CGFloat(steps)
+        let p = cylinderWarp(u, halfH)
+        if i == 0 { path.move(to: p) } else { path.addLine(to: p) }
+    }
+    for i in (0...steps).reversed() {
+        let u = uMin + (uMax - uMin) * CGFloat(i) / CGFloat(steps)
+        path.addLine(to: cylinderWarp(u, -halfH))
+    }
+    path.closeSubpath()
+    return path
+}
+
+func makeWarpedCurveLine(uMin: CGFloat, uMax: CGFloat, v: CGFloat) -> CGPath {
+    let steps = 160
+    let path = CGMutablePath()
+    for i in 0...steps {
+        let u = uMin + (uMax - uMin) * CGFloat(i) / CGFloat(steps)
+        let p = cylinderWarp(u, v)
+        if i == 0 { path.move(to: p) } else { path.addLine(to: p) }
+    }
+    return path
+}
+
 enum HoleStyle {
     case white, red, yellow, green
 
     var colors: (top: CGColor, bottom: CGColor) {
         switch self {
-        case .white:  return (hex(0xF7F7F7), hex(0xEAEAEA))
-        case .red:    return (hex(0xFF6B63), hex(0xF04B43))
-        case .yellow: return (hex(0xFFCA42), hex(0xF2AA1B))
-        case .green:  return (hex(0x36D650), hex(0x20B537))
+        case .white:  return (hex(0xF6F6F7), hex(0xE6E6EA))
+        case .red:    return (hex(0xFF6B63), hex(0xEE463E))
+        case .yellow: return (hex(0xFFCA42), hex(0xF0A616))
+        case .green:  return (hex(0x36D650), hex(0x1EB135))
         }
     }
 
     var glow: CGColor? {
         switch self {
         case .white:  return nil
-        case .red:    return rgba(255, 95, 87, 0.35)
+        case .red:    return rgba(255, 95, 87, 0.36)
         case .yellow: return rgba(254, 188, 46, 0.32)
         case .green:  return rgba(40, 200, 64, 0.32)
         }
     }
-}
 
-func drawFiveSprockets(
-    in ctx: CGContext,
-    stripRect: CGRect,
-    yCenter: CGFloat,
-    diameter: CGFloat,
-    horizontalInset: CGFloat,
-    centeredTrafficLights: Bool
-) {
-    let count = 5
-    let usableW = stripRect.width - horizontalInset * 2.0
-    let spacing = (usableW - diameter * CGFloat(count)) / CGFloat(count - 1)
-
-    for i in 0..<count {
-        let x = stripRect.minX + horizontalInset + CGFloat(i) * (diameter + spacing)
-        let circleRect = CGRect(x: x, y: yCenter - diameter / 2.0, width: diameter, height: diameter)
-        let style: HoleStyle
-        if centeredTrafficLights {
-            switch i {
-            case 1: style = .red
-            case 2: style = .yellow
-            case 3: style = .green
-            default: style = .white
-            }
-        } else {
-            style = .white
+    var isTrafficLight: Bool {
+        switch self {
+        case .white: return false
+        default: return true
         }
-
-        let colors = style.colors
-
-        if let glow = style.glow {
-            ctx.saveGState()
-            ctx.setShadow(offset: .zero, blur: 10, color: glow)
-            ctx.setFillColor(colors.top)
-            ctx.fillEllipse(in: circleRect)
-            ctx.restoreGState()
-        }
-
-        ctx.saveGState()
-        ctx.addEllipse(in: circleRect)
-        ctx.clip()
-        fillLinearGradient(in: ctx, rect: circleRect, top: colors.top, bottom: colors.bottom)
-
-        if case .white = style {
-            ctx.setStrokeColor(rgba(0, 0, 0, 0.22))
-            ctx.setLineWidth(diameter * 0.11)
-            ctx.strokeEllipse(in: circleRect.offsetBy(dx: 0, dy: -diameter * 0.06))
-        } else {
-            ctx.setStrokeColor(rgba(255, 255, 255, 0.26))
-            ctx.setLineWidth(2.0)
-            ctx.strokeEllipse(in: circleRect.insetBy(dx: 1.5, dy: 1.5))
-        }
-        ctx.restoreGState()
     }
 }
 
@@ -229,20 +211,20 @@ func renderIcon(pixelSize: Int) -> CGImage {
 
     // Apple HIG soft ambient + downward key shadow on transparent canvas.
     ctx.saveGState()
-    ctx.setShadow(offset: CGSize(width: 0, height: -14), blur: 32, color: rgba(0, 0, 0, 0.22))
+    ctx.setShadow(offset: CGSize(width: 0, height: -14), blur: 32, color: rgba(0, 0, 0, 0.24))
     ctx.addPath(squircle)
     ctx.setFillColor(hex(0xFFFFFF))
     ctx.fillPath()
     ctx.restoreGState()
 
     ctx.saveGState()
-    ctx.setShadow(offset: CGSize(width: 0, height: -4), blur: 10, color: rgba(0, 0, 0, 0.11))
+    ctx.setShadow(offset: CGSize(width: 0, height: -4), blur: 10, color: rgba(0, 0, 0, 0.12))
     ctx.addPath(squircle)
     ctx.setFillColor(hex(0xFFFFFF))
     ctx.fillPath()
     ctx.restoreGState()
 
-    // Draw interior scaled cleanly into bodyRect (local 0..1024 design coordinates).
+    // Clip to outer squircle.
     ctx.saveGState()
     ctx.addPath(squircle)
     ctx.clip()
@@ -253,102 +235,179 @@ func renderIcon(pixelSize: Int) -> CGImage {
     ctx.scaleBy(x: bodyScale, y: bodyScale)
 
     let full = CGRect(x: 0, y: 0, width: 1024, height: 1024)
-    fillLinearGradient(in: ctx, rect: full, top: hex(0xFFFFFF), bottom: hex(0xF0F0F0))
+    fillLinearGradient(in: ctx, rect: full, top: hex(0xFFFFFF), bottom: hex(0xEFEFF1))
 
-    // Horizontal filmstrip segment with straight top/bottom rails and serrated left/right cut edges.
-    let stripW: CGFloat = 716
-    let stripH: CGFloat = 568
-    let stripRect = CGRect(x: (1024 - stripW) / 2.0, y: (1024 - stripH) / 2.0, width: stripW, height: stripH)
-    let stripPath = serratedFilmstripPath(in: stripRect, notches: 7, depth: 26, tipRadius: 6, cornerRadius: 10)
-
-    // Elevation shadow under floating neutral matte-charcoal filmstrip.
-    ctx.saveGState()
-    ctx.setShadow(offset: CGSize(width: 0, height: -18), blur: 36, color: rgba(0, 0, 0, 0.24))
-    ctx.addPath(stripPath)
-    ctx.setFillColor(hex(0x242424))
-    ctx.fillPath()
+    // Porcelain inner specular rim drawn beneath the edge-to-edge filmstrip so it doesn't cross dark edges.
     ctx.restoreGState()
-
-    ctx.saveGState()
-    ctx.addPath(stripPath)
-    ctx.clip()
-    fillLinearGradient(in: ctx, rect: stripRect, top: hex(0x343434), bottom: hex(0x202020))
-
-    let centerW: CGFloat = 416
-    let centerH: CGFloat = 334
-    let centerMinX = (1024 - centerW) / 2.0
-    let centerMinY = (1024 - centerH) / 2.0
-    let centerMaxY = centerMinY + centerH
-    let topRailY = (stripRect.maxY + centerMaxY) / 2.0
-    let botRailY = (stripRect.minY + centerMinY) / 2.0
-
-    drawFiveSprockets(
-        in: ctx, stripRect: stripRect, yCenter: topRailY,
-        diameter: 50, horizontalInset: 74, centeredTrafficLights: true
-    )
-    drawFiveSprockets(
-        in: ctx, stripRect: stripRect, yCenter: botRailY,
-        diameter: 50, horizontalInset: 74, centeredTrafficLights: false
-    )
-
-    // Left & right matte #CCCCCC neighboring frames peeking smoothly inside the strip.
-    let sideH: CGFloat = 298
-    let sideY = (1024 - sideH) / 2.0
-    let sideW: CGFloat = 240
-    let gap: CGFloat = 30
-    let leftRect = CGRect(x: centerMinX - gap - sideW, y: sideY, width: sideW, height: sideH)
-    let rightRect = CGRect(x: centerMinX + centerW + gap, y: sideY, width: sideW, height: sideH)
-
-    for side in [leftRect, rightRect] {
-        let p = roundedRectPath(side, radius: 28)
-        ctx.saveGState()
-        ctx.addPath(p)
-        ctx.setFillColor(hex(0xCCCCCC))
-        ctx.fillPath()
-        ctx.restoreGState()
-    }
-
-    ctx.restoreGState() // end strip clip
-
-    // Subtle crisp dark-metal rim around floating graphite strip.
-    ctx.saveGState()
-    ctx.addPath(stripPath)
-    ctx.setStrokeColor(rgba(255, 255, 255, 0.14))
-    ctx.setLineWidth(2.5)
-    ctx.strokePath()
-    ctx.restoreGState()
-
-    // Elevated center matte #EEEEEE active window frame.
-    let centerRect = CGRect(x: centerMinX, y: centerMinY, width: centerW, height: centerH)
-    let centerPath = roundedRectPath(centerRect, radius: 38)
-
-    ctx.saveGState()
-    ctx.setShadow(offset: CGSize(width: 0, height: -10), blur: 28, color: rgba(0, 0, 0, 0.36))
-    ctx.addPath(centerPath)
-    ctx.setFillColor(hex(0xEEEEEE))
-    ctx.fillPath()
-    ctx.restoreGState()
-
-    ctx.saveGState()
-    ctx.addPath(centerPath)
-    ctx.setFillColor(hex(0xEEEEEE))
-    ctx.fillPath()
-    ctx.restoreGState()
-
-    ctx.saveGState()
-    ctx.addPath(centerPath)
-    ctx.setStrokeColor(rgba(255, 255, 255, 0.38))
-    ctx.setLineWidth(2.0)
-    ctx.strokePath()
-    ctx.restoreGState()
-
-    ctx.restoreGState() // end body transform
-
-    // Crisp Apple HIG inner specular highlight rim.
     ctx.saveGState()
     ctx.addPath(squircle)
     ctx.setStrokeColor(rgba(255, 255, 255, 0.88))
     ctx.setLineWidth(4.0)
+    ctx.strokePath()
+    ctx.restoreGState()
+    ctx.saveGState()
+    ctx.translateBy(x: bodyRect.minX, y: bodyRect.minY)
+    ctx.scaleBy(x: bodyScale, y: bodyScale)
+
+    // Full-bleed 3D cylindrical horizontal filmstrip band.
+    let stripHalfH: CGFloat = 276
+    let uExtent: CGFloat = 1020
+    let stripPath = makeWarpedStripPath(uMin: -uExtent, uMax: uExtent, halfH: stripHalfH)
+
+    // Elevation shadow cast by the curved filmstrip onto the porcelain backdrop.
+    ctx.saveGState()
+    ctx.setShadow(offset: CGSize(width: 0, height: -18), blur: 36, color: rgba(0, 0, 0, 0.25))
+    ctx.addPath(stripPath)
+    ctx.setFillColor(hex(0x222222))
+    ctx.fillPath()
+    ctx.restoreGState()
+
+    // Filmstrip interior.
+    ctx.saveGState()
+    ctx.addPath(stripPath)
+    ctx.clip()
+
+    fillLinearGradient(in: ctx, rect: full, top: hex(0x343436), bottom: hex(0x1D1D1F))
+
+    // Subtle cylindrical lighting sheen across the curved dark-graphite strip.
+    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+    let stripSheen = CGGradient(
+        colorsSpace: cs,
+        colors: [rgba(0, 0, 0, 0.34), rgba(255, 255, 255, 0.09), rgba(0, 0, 0, 0.34)] as CFArray,
+        locations: [0.0, 0.50, 1.0]
+    )!
+    ctx.drawLinearGradient(stripSheen, start: CGPoint(x: 0, y: 512), end: CGPoint(x: 1024, y: 512), options: [])
+
+    // Subtle top/bottom specular bevel along the curved rails.
+    ctx.saveGState()
+    ctx.addPath(makeWarpedCurveLine(uMin: -uExtent, uMax: uExtent, v: stripHalfH - 1.5))
+    ctx.setStrokeColor(rgba(255, 255, 255, 0.16))
+    ctx.setLineWidth(2.5)
+    ctx.strokePath()
+    ctx.addPath(makeWarpedCurveLine(uMin: -uExtent, uMax: uExtent, v: -stripHalfH + 1.5))
+    ctx.setStrokeColor(rgba(0, 0, 0, 0.30))
+    ctx.setLineWidth(2.5)
+    ctx.strokePath()
+    ctx.restoreGState()
+
+    // Three equal-height pure #EEEEEE window frames wrapped onto the 3D cylinder.
+    let winHalfH: CGFloat = 164
+    let centerW: CGFloat = 446
+    let sideW: CGFloat = 446
+    let gap: CGFloat = 34
+    let winRadius: CGFloat = 36
+
+    let winRanges: [(CGFloat, CGFloat)] = [
+        (-centerW / 2.0 - gap - sideW, -centerW / 2.0 - gap),
+        (-centerW / 2.0, centerW / 2.0),
+        (centerW / 2.0 + gap, centerW / 2.0 + gap + sideW),
+    ]
+
+    let cylTint = CGGradient(
+        colorsSpace: cs,
+        colors: [rgba(0, 0, 0, 0.14), rgba(0, 0, 0, 0.0), rgba(0, 0, 0, 0.0), rgba(0, 0, 0, 0.14)] as CFArray,
+        locations: [0.0, 0.26, 0.74, 1.0]
+    )!
+
+    for (uMin, uMax) in winRanges {
+        let pts = sampleRoundedRect(uMin: uMin, uMax: uMax, vMin: -winHalfH, vMax: winHalfH, radius: winRadius)
+        let wp = makeWarpedPath(points: pts)
+
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -6), blur: 16, color: rgba(0, 0, 0, 0.28))
+        ctx.addPath(wp)
+        ctx.setFillColor(hex(0xEEEEEE))
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        // Gentle wrap shading near the outer edges to reinforce cylindrical curvature.
+        ctx.saveGState()
+        ctx.addPath(wp)
+        ctx.clip()
+        ctx.drawLinearGradient(cylTint, start: CGPoint(x: 0, y: 512), end: CGPoint(x: 1024, y: 512), options: [])
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        ctx.addPath(wp)
+        ctx.setStrokeColor(rgba(255, 255, 255, 0.36))
+        ctx.setLineWidth(1.8)
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    // 35mm rounded-rectangle sprockets warped cleanly onto the top & bottom curved rails.
+    let railV = (stripHalfH + winHalfH) / 2.0
+    let spW: CGFloat = 56
+    let spH: CGFloat = 39
+    let spR: CGFloat = 11
+    let spStep: CGFloat = 148
+    let spHalfCount = 4
+
+    for isTop in [true, false] {
+        let vCenter = isTop ? railV : -railV
+        for idx in (-spHalfCount)...spHalfCount {
+            let uCenter = CGFloat(idx) * spStep
+            let style: HoleStyle
+            if isTop {
+                switch idx {
+                case -1: style = .red
+                case 0:  style = .yellow
+                case 1:  style = .green
+                default: style = .white
+                }
+            } else {
+                style = .white
+            }
+
+            let pts = sampleRoundedRect(
+                uMin: uCenter - spW / 2.0,
+                uMax: uCenter + spW / 2.0,
+                vMin: vCenter - spH / 2.0,
+                vMax: vCenter + spH / 2.0,
+                radius: spR
+            )
+            let p = makeWarpedPath(points: pts)
+            let bounds = p.boundingBoxOfPath
+            let colors = style.colors
+
+            if let glow = style.glow {
+                ctx.saveGState()
+                ctx.setShadow(offset: .zero, blur: 12, color: glow)
+                ctx.addPath(p)
+                ctx.setFillColor(colors.top)
+                ctx.fillPath()
+                ctx.restoreGState()
+            }
+
+            ctx.saveGState()
+            ctx.addPath(p)
+            ctx.clip()
+            fillLinearGradient(in: ctx, rect: bounds, top: colors.top, bottom: colors.bottom)
+
+            if style.isTrafficLight {
+                ctx.setStrokeColor(rgba(255, 255, 255, 0.28))
+                ctx.setLineWidth(2.4)
+                ctx.addPath(p)
+                ctx.strokePath()
+            } else {
+                ctx.translateBy(x: 0, y: -2.8)
+                ctx.setStrokeColor(rgba(0, 0, 0, 0.22))
+                ctx.setLineWidth(4.5)
+                ctx.addPath(p)
+                ctx.strokePath()
+            }
+            ctx.restoreGState()
+        }
+    }
+
+    ctx.restoreGState() // end strip clip
+    ctx.restoreGState() // end body transform
+
+    // Unified subtle inner glass rim.
+    ctx.saveGState()
+    ctx.addPath(squircle)
+    ctx.setStrokeColor(rgba(255, 255, 255, 0.20))
+    ctx.setLineWidth(3.0)
     ctx.strokePath()
     ctx.restoreGState()
 
