@@ -293,7 +293,7 @@ public struct FilmWMConfig: Codable, Equatable, Sendable {
 }
 
 public enum FilmWMPaths {
-    public static let appVersion = "1.0.6"
+    public static let appVersion = "1.0.7"
 
     public static func configDirectory(
         environment: [String: String] = ProcessInfo.processInfo.environment,
