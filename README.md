@@ -1,12 +1,23 @@
 <a id="zh"></a>
 
 <p align="center">
-  <img src="./Assets/AppIcon.png" alt="FilmWM Icon" width="112" height="112" />
+  <img src="./Assets/AppIcon.png" width="88" height="88" alt="FilmWM" />
 </p>
 
-# FilmWM
+<h1 align="center">FilmWM</h1>
 
-<p align="center"><a href="#en">English</a></p>
+<p align="center">
+  纯 Swift 从零编写的 macOS <strong>水平胶片滚动窗口管理器</strong><br />
+  <sub>当前窗口严格居中 · 无限循环卷绕 · 黄金比例列宽 · VSync 刚体动画 · 零外部依赖与零界面冗余</sub>
+</p>
+
+<p align="center">
+  <strong>简体中文</strong> · <a href="#en">English</a>
+  &nbsp;&nbsp;|&nbsp;&nbsp;
+  <code>macOS 14+</code> · <code>Swift 6</code> · <code>Zero-Dep</code> · <code>MIT</code>
+</p>
+
+---
 
 一款纯 Swift 从零编写、零外部依赖、键盘优先的 macOS 水平胶片滚动窗口管理器——灵感源自 GNOME PaperWM 与 Niri。
 
@@ -139,9 +150,24 @@ filmwmctl quit
 
 <a id="en"></a>
 
-# FilmWM
+<p align="center">
+  <img src="./Assets/AppIcon.png" width="88" height="88" alt="FilmWM" />
+</p>
 
-<p align="center"><a href="#zh">简体中文</a></p>
+<h1 align="center">FilmWM</h1>
+
+<p align="center">
+  Clean-room, keyboard-first <strong>horizontal filmstrip window manager</strong> for macOS<br />
+  <sub>Always-Centered Focus · Infinite Wrap-Around · Golden-Ratio Widths · VSync Rigid Motion · Zero Dependencies</sub>
+</p>
+
+<p align="center">
+  <a href="#zh">简体中文</a> · <strong>English</strong>
+  &nbsp;&nbsp;|&nbsp;&nbsp;
+  <code>macOS 14+</code> · <code>Swift 6</code> · <code>Zero-Dep</code> · <code>MIT</code>
+</p>
+
+---
 
 A clean-room, zero-dependency, keyboard-first horizontal filmstrip scrolling window manager for macOS — inspired by GNOME PaperWM and Niri, built in pure Swift.
 
