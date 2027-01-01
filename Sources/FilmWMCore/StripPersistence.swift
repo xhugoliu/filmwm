@@ -539,18 +539,42 @@ public struct StripSessionMemory: Equatable, Sendable {
         let newID = window.windowID
         let entryLeftSet = Set(entry.leftNeighbors)
         let entryRightSet = Set(entry.rightNeighbors)
+        var leftIndexByID: [WindowID: Int] = [:]
+        leftIndexByID.reserveCapacity(entry.leftNeighbors.count)
+        for (idx, id) in entry.leftNeighbors.enumerated() {
+            leftIndexByID[id] = idx
+        }
+        var rightIndexByID: [WindowID: Int] = [:]
+        rightIndexByID.reserveCapacity(entry.rightNeighbors.count)
+        for (idx, id) in entry.rightNeighbors.enumerated() {
+            rightIndexByID[id] = idx
+        }
 
         for i in departed.indices {
             if oldID != newID {
                 departed[i].leftNeighbors = departed[i].leftNeighbors.map { $0 == oldID ? newID : $0 }
                 departed[i].rightNeighbors = departed[i].rightNeighbors.map { $0 == oldID ? newID : $0 }
             }
-            // Maintain relative ordering even when adjacent windows departed sequentially.
+            // Maintain relative ordering even when windows departed sequentially across batches.
+            // Preserve nearest-to-farthest priority so a restored window never jumps ahead of
+            // closer intermediate neighbors between itself and a non-adjacent departed sibling.
             let siblingOldID = departed[i].column.id
-            if entryRightSet.contains(siblingOldID), !departed[i].leftNeighbors.contains(newID) {
-                departed[i].leftNeighbors.insert(newID, at: 0)
-            } else if entryLeftSet.contains(siblingOldID), !departed[i].rightNeighbors.contains(newID) {
-                departed[i].rightNeighbors.insert(newID, at: 0)
+            if let rightPos = rightIndexByID[siblingOldID], !departed[i].leftNeighbors.contains(newID) {
+                let between = Set(entry.rightNeighbors[0..<rightPos])
+                let insertAt = Self.neighborInsertionIndex(
+                    in: departed[i].leftNeighbors,
+                    between: between,
+                    beyond: entryLeftSet
+                )
+                departed[i].leftNeighbors.insert(newID, at: insertAt)
+            } else if let leftPos = leftIndexByID[siblingOldID], !departed[i].rightNeighbors.contains(newID) {
+                let between = Set(entry.leftNeighbors[0..<leftPos])
+                let insertAt = Self.neighborInsertionIndex(
+                    in: departed[i].rightNeighbors,
+                    between: between,
+                    beyond: entryRightSet
+                )
+                departed[i].rightNeighbors.insert(newID, at: insertAt)
             }
         }
 
@@ -569,6 +593,23 @@ public struct StripSessionMemory: Equatable, Sendable {
         if departed.count > maxDepartedCount {
             departed = Array(departed.suffix(maxDepartedCount))
         }
+    }
+
+    /// Computes the nearest-to-farthest insertion index for a restored window ID inside a
+    /// remaining departed sibling's neighbor list: strictly after any windows known to lie
+    /// `between` them, and before any windows known to lie `beyond` the restored window.
+    private static func neighborInsertionIndex(
+        in neighbors: [WindowID],
+        between: Set<WindowID>,
+        beyond: Set<WindowID>
+    ) -> Int {
+        let minIndex = neighbors.lastIndex(where: { between.contains($0) }).map { $0 + 1 } ?? 0
+        if minIndex < neighbors.count,
+           let firstBeyond = neighbors[minIndex...].firstIndex(where: { beyond.contains($0) })
+        {
+            return firstBeyond
+        }
+        return neighbors.count
     }
 
     private static func insertionIndex(

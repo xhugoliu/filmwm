@@ -964,9 +964,13 @@ final class WindowController {
             var tiled: [WindowID: LiveWindowRecord] = [:]
             var floating: Set<WindowID> = []
             var all: [WindowID: LiveWindowRecord] = [:]
+            var fullscreenIDs: Set<WindowID> = []
 
             func record(_ rec: LiveWindowRecord, disposition: WindowDisposition) {
                 lock.lock()
+                if rec.metadata.isFullscreen && rec.metadata.axRole == "AXWindow" {
+                    fullscreenIDs.insert(rec.metadata.windowID)
+                }
                 switch disposition {
                 case .tile:
                     tiled[rec.metadata.windowID] = rec
@@ -1002,6 +1006,7 @@ final class WindowController {
             let finalTiled = collector.tiled
             let finalFloating = collector.floating
             let finalAll = collector.all
+            let finalFullscreenIDs = collector.fullscreenIDs
 
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1010,6 +1015,7 @@ final class WindowController {
                     reason: reason,
                     discoveredTiled: finalTiled,
                     discoveredFloating: finalFloating,
+                    discoveredFullscreenIDs: finalFullscreenIDs,
                     allLive: finalAll,
                     activeFrontWindowID: activeFrontWindowID
                 )
@@ -1025,9 +1031,25 @@ final class WindowController {
         reason: WindowSyncReason,
         discoveredTiled: [WindowID: LiveWindowRecord],
         discoveredFloating: Set<WindowID>,
+        discoveredFullscreenIDs: Set<WindowID>,
         allLive: [WindowID: LiveWindowRecord],
         activeFrontWindowID: WindowID?
     ) {
+        if WindowSyncReason.shouldPreserveOffSpaceStrip(
+            discoveredTiledCount: discoveredTiled.count,
+            fullscreenWindowIDs: discoveredFullscreenIDs
+        ) {
+            if !stripState.isEmpty {
+                let fullscreenInStrip = stripState.columns
+                    .map(\.id)
+                    .filter { discoveredFullscreenIDs.contains($0) }
+                if !fullscreenInStrip.isEmpty {
+                    removeColumnsImmediately(fullscreenInStrip)
+                }
+            }
+            return
+        }
+
         let previousLiveWindows = liveWindows
         let previousFocusedID = stripState.focusedID
         liveWindows = allLive

@@ -596,6 +596,11 @@ struct StripLayoutEngineTests {
         #expect(WindowSyncReason.postTransitionReconcileDelay(animationEnabled: true, durationMs: 180) == 0.36)
         #expect(WindowSyncReason.postTransitionReconcileDelay(animationEnabled: false, durationMs: 180) == 0.36)
         #expect(abs(WindowSyncReason.postTransitionReconcileDelay(animationEnabled: true, durationMs: 300) - 0.44) < 0.001)
+
+        #expect(WindowSyncReason.shouldPreserveOffSpaceStrip(discoveredTiledCount: 0, fullscreenWindowIDs: [148]) == true)
+        #expect(WindowSyncReason.shouldPreserveOffSpaceStrip(discoveredTiledCount: 0, fullscreenWindowIDs: []) == false)
+        #expect(WindowSyncReason.shouldPreserveOffSpaceStrip(discoveredTiledCount: 3, fullscreenWindowIDs: [148]) == false)
+        #expect(WindowSyncReason.shouldPreserveOffSpaceStrip(discoveredTiledCount: 3, fullscreenWindowIDs: []) == false)
     }
 
     @Test("nextLiveWindowID skips stale tray columns across focus directions and wrap boundaries")

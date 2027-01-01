@@ -403,4 +403,170 @@ struct StripPersistenceTests {
             ) == "/custom/state.json"
         )
     }
+
+    @Test("Preserves non-adjacent right-side order after fullscreen-style two-stage departure and exit")
+    func sequentialFullscreenDeparturePreservesRightNeighborOrder() {
+        // Exact sequence: [Music(169), Chrome(148), Antigravity(8693), WeCom(190)].
+        let initialColumns = [
+            StripColumn(id: 169, widthSpec: .proportion(0.38195), knownMinWidth: 980),
+            StripColumn(id: 148, widthSpec: .proportion(0.61804)),
+            StripColumn(id: 8693, widthSpec: .proportion(0.5)),
+            StripColumn(id: 190, widthSpec: .proportion(0.5)),
+        ]
+        let meta: [WindowID: (bundleID: String, title: String)] = [
+            169: ("com.apple.Music", "Music"),
+            148: ("com.google.Chrome", "Video - Google Chrome"),
+            8693: ("com.google.antigravity", "Antigravity"),
+            190: ("com.tencent.WeWorkMac", "WeCom"),
+        ]
+
+        // Case 1: Chrome departs first (AXFullScreen=true), then remaining Desktop-1 windows depart
+        // on Space switch, then all 4 return in one batch sorted left-to-right by frameX.
+        var state = StripState(columns: initialColumns, focusedID: 148)
+        var memory = StripSessionMemory()
+
+        memory.recordRemovals(removedIDs: [148], from: state.columns, metadataByID: meta, now: 100)
+        state.removeWindow(id: 148)
+        #expect(state.columns.map(\.id) == [169, 8693, 190])
+
+        memory.recordRemovals(removedIDs: [169, 8693, 190], from: state.columns, metadataByID: meta, now: 101)
+        state.removeWindow(id: 169)
+        state.removeWindow(id: 8693)
+        state.removeWindow(id: 190)
+        #expect(state.isEmpty)
+
+        let returnedBatch = [
+            WindowIdentity(windowID: 169, bundleID: "com.apple.Music", title: "Music", initialWidth: 980, frameX: -416),
+            WindowIdentity(windowID: 148, bundleID: "com.google.Chrome", title: "Video - Google Chrome", initialWidth: 1414, frameX: 445),
+            WindowIdentity(windowID: 8693, bundleID: "com.google.antigravity", title: "Antigravity", initialWidth: 1144, frameX: 580),
+            WindowIdentity(windowID: 190, bundleID: "com.tencent.WeWorkMac", title: "WeCom", initialWidth: 1144, frameX: 1740),
+        ]
+        memory.reconcileNewWindows(
+            returnedBatch,
+            into: &state,
+            existingMetadataByID: [:],
+            defaultWidthMode: .app,
+            presets: presets,
+            activeFrontWindowID: 148,
+            wasEmpty: true,
+            now: 200
+        )
+        #expect(state.columns.map(\.id) == [169, 148, 8693, 190])
+
+        // Case 2: Every possible single-window restoration permutation (all 4! = 24 orders)
+        // restores the exact original column order.
+        let ids: [WindowID] = [169, 148, 8693, 190]
+        func permutations(_ arr: [WindowID]) -> [[WindowID]] {
+            guard arr.count > 1 else { return [arr] }
+            var result: [[WindowID]] = []
+            for i in arr.indices {
+                var rest = arr
+                let picked = rest.remove(at: i)
+                for tail in permutations(rest) {
+                    result.append([picked] + tail)
+                }
+            }
+            return result
+        }
+
+        for order in permutations(ids) {
+            var permState = StripState(columns: initialColumns, focusedID: 148)
+            var permMemory = StripSessionMemory()
+            permMemory.recordRemovals(removedIDs: [148], from: permState.columns, metadataByID: meta, now: 100)
+            permState.removeWindow(id: 148)
+            permMemory.recordRemovals(removedIDs: [169, 8693, 190], from: permState.columns, metadataByID: meta, now: 101)
+            for wid in [169, 8693, 190] as [WindowID] {
+                permState.removeWindow(id: wid)
+            }
+
+            var liveMeta: [WindowID: (bundleID: String, title: String)] = [:]
+            for (step, wid) in order.enumerated() {
+                let m = meta[wid]!
+                let win = WindowIdentity(
+                    windowID: wid,
+                    bundleID: m.bundleID,
+                    title: m.title,
+                    initialWidth: 1000,
+                    frameX: Double(step * 100)
+                )
+                permMemory.reconcileNewWindows(
+                    [win],
+                    into: &permState,
+                    existingMetadataByID: liveMeta,
+                    defaultWidthMode: .app,
+                    presets: presets,
+                    activeFrontWindowID: nil,
+                    wasEmpty: permState.isEmpty,
+                    now: 200 + Double(step)
+                )
+                liveMeta[wid] = m
+            }
+            #expect(permState.columns.map(\.id) == [169, 148, 8693, 190])
+        }
+    }
+
+    @Test("Preserves multi-window tails on both left and right sides after sequential departures")
+    func sequentialDeparturePreservesLongRightAndLeftTails() {
+        // 5-window strip: [1, 2, 3, 4, 5]. Window 2 departs first, then 1, 3, 4, 5 depart.
+        let fiveCols = (1...5).map { StripColumn(id: WindowID($0), widthSpec: .proportion(0.5)) }
+        let meta: [WindowID: (bundleID: String, title: String)] = [
+            1: ("com.a", "A"),
+            2: ("com.b", "B"),
+            3: ("com.c", "C"),
+            4: ("com.d", "D"),
+            5: ("com.e", "E"),
+        ]
+
+        var rightTailState = StripState(columns: fiveCols, focusedID: 2)
+        var rightTailMemory = StripSessionMemory()
+        rightTailMemory.recordRemovals(removedIDs: [2], from: rightTailState.columns, metadataByID: meta, now: 10)
+        rightTailState.removeWindow(id: 2)
+        rightTailMemory.recordRemovals(removedIDs: [1, 3, 4, 5], from: rightTailState.columns, metadataByID: meta, now: 11)
+        for wid in [1, 3, 4, 5] as [WindowID] { rightTailState.removeWindow(id: wid) }
+
+        let returnedFive = (1...5).map { idx in
+            let wid = WindowID(idx)
+            let m = meta[wid]!
+            return WindowIdentity(windowID: wid, bundleID: m.bundleID, title: m.title, initialWidth: 900, frameX: Double(idx * 200))
+        }
+        rightTailMemory.reconcileNewWindows(
+            returnedFive,
+            into: &rightTailState,
+            existingMetadataByID: [:],
+            defaultWidthMode: .app,
+            presets: presets,
+            activeFrontWindowID: 2,
+            wasEmpty: true,
+            now: 20
+        )
+        #expect(rightTailState.columns.map(\.id) == [1, 2, 3, 4, 5])
+
+        // Symmetric left-side case: [1, 2, 3, 4]. Window 3 departs first, then 1, 2, 4 depart,
+        // and 3 returns before 2 and 1.
+        let fourCols = (1...4).map { StripColumn(id: WindowID($0), widthSpec: .proportion(0.5)) }
+        var leftTailState = StripState(columns: fourCols, focusedID: 3)
+        var leftTailMemory = StripSessionMemory()
+        leftTailMemory.recordRemovals(removedIDs: [3], from: leftTailState.columns, metadataByID: meta, now: 10)
+        leftTailState.removeWindow(id: 3)
+        leftTailMemory.recordRemovals(removedIDs: [1, 2, 4], from: leftTailState.columns, metadataByID: meta, now: 11)
+        for wid in [1, 2, 4] as [WindowID] { leftTailState.removeWindow(id: wid) }
+
+        var liveMeta: [WindowID: (bundleID: String, title: String)] = [:]
+        for (step, wid) in ([3, 2, 1, 4] as [WindowID]).enumerated() {
+            let m = meta[wid]!
+            let win = WindowIdentity(windowID: wid, bundleID: m.bundleID, title: m.title, initialWidth: 900, frameX: 0)
+            leftTailMemory.reconcileNewWindows(
+                [win],
+                into: &leftTailState,
+                existingMetadataByID: liveMeta,
+                defaultWidthMode: .app,
+                presets: presets,
+                activeFrontWindowID: nil,
+                wasEmpty: leftTailState.isEmpty,
+                now: 20 + Double(step)
+            )
+            liveMeta[wid] = m
+        }
+        #expect(leftTailState.columns.map(\.id) == [1, 2, 3, 4])
+    }
 }

@@ -87,4 +87,15 @@ public enum WindowSyncReason: String, Codable, Equatable, Sendable {
         let animationSeconds = animationEnabled ? Double(max(40, durationMs)) / 1000.0 : 0
         return max(0.36, animationSeconds + 0.14)
     }
+
+    /// Returns `true` when a sync observed an active native macOS fullscreen Space (at least one
+    /// fullscreen `AXWindow` and zero visible tiled windows on this Space). Because
+    /// `kAXWindowsAttribute` only enumerates windows on the active Space, off-Space desktop columns
+    /// should be preserved instead of evicted into `departed` while watching fullscreen content.
+    public static func shouldPreserveOffSpaceStrip(
+        discoveredTiledCount: Int,
+        fullscreenWindowIDs: Set<WindowID>
+    ) -> Bool {
+        discoveredTiledCount == 0 && !fullscreenWindowIDs.isEmpty
+    }
 }
